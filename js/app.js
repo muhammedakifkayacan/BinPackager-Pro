@@ -14,16 +14,46 @@
   var fs = nodeRequire ? nodeRequire("fs") : null;
   var childProcess = nodeRequire ? nodeRequire("child_process") : null;
 
-  var packagerCore = null;
-  if (nodeRequire && path) {
+  function cleanCepFsPath(raw) {
+    if (!raw) return "";
+    var s = String(raw);
+    if (s.indexOf("file://") === 0) {
+      s = s.replace(/^file:\/\//i, "");
+      // Windows file:///C:/... -> C:/...
+      if (/^\/[A-Za-z]:\//.test(s)) {
+        s = s.slice(1);
+      }
+    }
     try {
-      var extRoot = csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION);
-      var corePath = extRoot
-        ? path.join(extRoot, "js", "packager-core.js")
-        : path.join(__dirname, "packager-core.js");
-      packagerCore = nodeRequire(corePath);
-    } catch (eCore) {
-      console.error("[BinPackager] Core load error:", eCore);
+      s = decodeURIComponent(s);
+    } catch (eDec) {}
+    return s;
+  }
+
+  var packagerCore = (typeof window !== "undefined" && window.BinPackagerCore) ? window.BinPackagerCore : null;
+  var coreLoadError = "";
+
+  if (!packagerCore && nodeRequire && path) {
+    var candidates = [];
+    try {
+      var extRoot = cleanCepFsPath(csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION));
+      if (extRoot) candidates.push(path.join(extRoot, "js", "packager-core.js"));
+    } catch (e1) {}
+    try {
+      var htmlFile = cleanCepFsPath(window.location.href || window.location.pathname);
+      if (htmlFile) candidates.push(path.join(path.dirname(htmlFile), "js", "packager-core.js"));
+    } catch (e2) {}
+    if (typeof __dirname === "string") {
+      candidates.push(path.join(__dirname, "packager-core.js"));
+    }
+
+    for (var ci = 0; ci < candidates.length; ci++) {
+      try {
+        packagerCore = nodeRequire(candidates[ci]);
+        if (packagerCore) break;
+      } catch (eCand) {
+        coreLoadError = eCand.message || String(eCand);
+      }
     }
   }
 
@@ -305,7 +335,11 @@
 
   function rebuildPlanAndRender() {
     if (!packagerCore) {
-      el.treeViewport.innerHTML = '<div class="empty-state">Node.js paketleme çekirdeği yüklenemedi.</div>';
+      el.btnPackage.disabled = true;
+      el.treeViewport.innerHTML =
+        '<div class="empty-state">Node.js paketleme çekirdeği yüklenemedi' +
+        (coreLoadError ? (": " + escapeHtml(coreLoadError)) : ".") +
+        "</div>";
       return;
     }
     if (!state.scanData) {

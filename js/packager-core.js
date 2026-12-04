@@ -1,12 +1,21 @@
 /**
- * BinPackager Pro — Core Packaging & .prproj XML Rewriter Engine (Node.js)
- * Compatible with Adobe CEP Node.js runtime and standalone Node.js CLI/testing.
+ * BinPackager Pro — Core Packaging & .prproj XML Rewriter Engine (Node.js & CEP Dual-Mode)
+ * Works both via <script src="./js/packager-core.js"> in Adobe CEP and require() in Node.js.
  */
+(function (rootScope) {
 "use strict";
 
-var fs = require("fs");
-var path = require("path");
-var zlib = require("zlib");
+var _nodeReq = (typeof cep_node !== "undefined" && cep_node.require)
+  ? cep_node.require
+  : (typeof require === "function" ? require : null);
+
+if (!_nodeReq) {
+  throw new Error("Node.js runtime (require / cep_node.require) bulunamadı. CEP manifest --enable-nodejs kontrol edin.");
+}
+
+var fs = _nodeReq("fs");
+var path = _nodeReq("path");
+var zlib = _nodeReq("zlib");
 
 var VIDEO_EXTS = {
   ".mp4": true, ".mov": true, ".mxf": true, ".avi": true, ".mkv": true,
@@ -1272,7 +1281,7 @@ async function executePackagePlan(plan, hooks) {
   };
 }
 
-module.exports = {
+var api = {
   normalizePathKey: normalizePathKey,
   sanitizeSegment: sanitizeSegment,
   formatBytesHuman: formatBytesHuman,
@@ -1281,3 +1290,11 @@ module.exports = {
   rewritePrprojFile: rewritePrprojFile,
   executePackagePlan: executePackagePlan
 };
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = api;
+}
+if (rootScope) {
+  rootScope.BinPackagerCore = api;
+}
+})(typeof window !== "undefined" ? window : (typeof global !== "undefined" ? global : this));
