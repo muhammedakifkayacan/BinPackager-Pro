@@ -1,0 +1,1283 @@
+/**
+ * BinPackager Pro — Core Packaging & .prproj XML Rewriter Engine (Node.js)
+ * Compatible with Adobe CEP Node.js runtime and standalone Node.js CLI/testing.
+ */
+"use strict";
+
+var fs = require("fs");
+var path = require("path");
+var zlib = require("zlib");
+
+var VIDEO_EXTS = {
+  ".mp4": true, ".mov": true, ".mxf": true, ".avi": true, ".mkv": true,
+  ".mts": true, ".m2ts": true, ".r3d": true, ".braw": true, ".ari": true,
+  ".webm": true, ".mpg": true, ".mpeg": true, ".m4v": true, ".3gp": true,
+  ".crm": true, ".dng": true
+};
+
+var AUDIO_EXTS = {
+  ".wav": true, ".mp3": true, ".aac": true, ".m4a": true, ".aif": true,
+  ".aiff": true, ".flac": true, ".ogg": true, ".bwf": true, ".wma": true
+};
+
+var IMAGE_EXTS = {
+  ".png": true, ".jpg": true, ".jpeg": true, ".tif": true, ".tiff": true,
+  ".exr": true, ".dpx": true, ".tga": true, ".bmp": true, ".webp": true,
+  ".gif": true, ".psd": true, ".ai": true, ".eps": true, ".svg": true,
+  ".heic": true
+};
+
+var SEQ_FRAME_EXTS = {
+  ".png": true, ".jpg": true, ".jpeg": true, ".tif": true, ".tiff": true,
+  ".exr": true, ".dpx": true, ".tga": true, ".bmp": true, ".cin": true
+};
+
+var SIDECAR_EXTS_MAP = {
+  ".xmp": true,
+  ".sidecar": true,
+  ".rmd": true,
+  ".smi": true,
+  ".ale": true,
+  ".lut": true,
+  ".cube": true
+};
+
+/**
+ * Normalizes a filesystem path into a canonical lookup key (NFC-normalized for macOS Turkish chars).
+ */
+function normalizePathKey(p) {
+  if (!p || typeof p !== "string") return "";
+  var trimmed = p.trim();
+  if (!trimmed) return "";
+  var resolved = path.resolve(trimmed);
+  if (typeof resolved.normalize === "function") {
+    resolved = resolved.normalize("NFC");
+  }
+  if (process.platform === "win32") {
+    resolved = resolved.toLowerCase();
+  }
+  return resolved;
+}
+
+/**
+ * Sanitizes a Premiere Bin or Project name into a cross-platform safe folder/file segment
+ * while preserving Turkish and international letters (ç, ğ, ı, İ, ö, ş, ü).
+ */
+function sanitizeSegment(raw, fallback) {
+  var fb = fallback || "Unnamed";
+  if (raw === null || raw === undefined) return fb;
+  var s = String(raw).trim();
+  if (typeof s.normalize === "function") {
+    s = s.normalize("NFC");
+  }
+  // Replace filesystem-reserved characters across macOS, Windows & ExFAT
+  s = s.replace(/[\/\\:*?"<>|\x00-\x1F]/g, "-");
+  // Collapse repeated spaces
+  s = s.replace(/\s+/g, " ").trim();
+  // Strip trailing dots/spaces (Windows/ExFAT compatibility)
+  s = s.replace(/[. ]+$/g, "");
+  if (!s || s === "." || s === "..") return fb;
+  return s;
+}
+
+function decodeXmlEntities(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) {
+      return String.fromCharCode(parseInt(hex, 16));
+    })
+    .replace(/&#([0-9]+);/g, function (_, dec) {
+      return String.fromCharCode(parseInt(dec, 10));
+    })
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function encodeXmlEntities(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function classifyMediaCategory(filePath) {
+  var ext = path.extname(filePath || "").toLowerCase();
+  if (VIDEO_EXTS[ext]) return "Video";
+  if (AUDIO_EXTS[ext]) return "Audio";
+  if (IMAGE_EXTS[ext]) return "Images";
+  if (ext === ".aep" || ext === ".mogrt" || ext === ".aegraphic" || ext === ".prproj") {
+    return "Graphics_AE";
+  }
+  return "Other_Media";
+}
+
+function isGzipBuffer(buf) {
+  return Boolean(buf && buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
+}
+
+function readPrprojXmlString(prprojPath) {
+  if (!prprojPath || !fs.existsSync(prprojPath)) {
+    return null;
+  }
+  var raw = fs.readFileSync(prprojPath);
+  if (isGzipBuffer(raw)) {
+    return zlib.gunzipSync(raw).toString("utf8");
+  }
+  return raw.toString("utf8");
+}
+
+/**
+ * Checks if a path stored inside <Media><FilePath>...</FilePath></Media> looks like
+ * a real filesystem path rather than Premiere's synthetic numeric IDs (e.g. "1196574294").
+ */
+function looksLikeRealFilePath(str) {
+  if (!str) return false;
+  var s = String(str).trim();
+  if (!s) return false;
+  if (/^\d+$/.test(s)) return false;
+  if (s.indexOf("/") !== -1 || /^[A-Za-z]:\\/.test(s) || s.indexOf("\\") !== -1) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts <Media> entries from a saved .prproj XML to discover:
+ * 1. Hidden capsule media (Motion Graphics Template Media, graphic assets, LUTs)
+ * 2. Which image files are marked as Still vs Image Sequence (<IsStill>false</IsStill>)
+ */
+function inspectPrprojMediaMetadata(prprojPath) {
+  var result = {
+    allMediaPaths: [],
+    nonStillPaths: {},
+    mogrtPaths: []
+  };
+  if (!prprojPath || !fs.existsSync(prprojPath)) {
+    return result;
+  }
+  var xml = null;
+  try {
+    xml = readPrprojXmlString(prprojPath);
+  } catch (e) {
+    return result;
+  }
+  if (!xml) return result;
+
+  // Map VideoStream ObjectID -> IsStill boolean
+  var videoStreamStillMap = {};
+  var vsRegex = /<VideoStream\b[^>]*ObjectID="(\d+)"[^>]*>([\s\S]*?)<\/VideoStream>/g;
+  var vsMatch;
+  while ((vsMatch = vsRegex.exec(xml)) !== null) {
+    var oid = vsMatch[1];
+    var body = vsMatch[2];
+    var isStillMatch = /<IsStill>(true|false)<\/IsStill>/.exec(body);
+    if (isStillMatch) {
+      videoStreamStillMap[oid] = isStillMatch[1] === "true";
+    }
+  }
+
+  var seen = {};
+  var mediaRegex = /<Media\b[^>]*>([\s\S]*?)<\/Media>/g;
+  var mMatch;
+  while ((mMatch = mediaRegex.exec(xml)) !== null) {
+    var mBody = mMatch[1];
+    var fpMatch = /<FilePath>([\s\S]*?)<\/FilePath>/.exec(mBody);
+    var afpMatch = /<ActualMediaFilePath>([\s\S]*?)<\/ActualMediaFilePath>/.exec(mBody);
+    var rawPath = fpMatch ? decodeXmlEntities(fpMatch[1].trim()) : (afpMatch ? decodeXmlEntities(afpMatch[1].trim()) : "");
+    if (!looksLikeRealFilePath(rawPath)) continue;
+
+    var key = normalizePathKey(rawPath);
+    if (!seen[key]) {
+      seen[key] = true;
+      result.allMediaPaths.push(rawPath);
+
+      if (rawPath.indexOf("Motion Graphics Template Media") !== -1 || /\.aegraphic$/i.test(rawPath) || /\.mogrt$/i.test(rawPath)) {
+        result.mogrtPaths.push(rawPath);
+      }
+    }
+
+    var vsRefMatch = /<VideoStream\s+ObjectRef="(\d+)"\s*\/>/.exec(mBody);
+    if (vsRefMatch && videoStreamStillMap[vsRefMatch[1]] === false) {
+      result.nonStillPaths[key] = true;
+    }
+  }
+
+  return result;
+}
+
+function safeStat(filePath) {
+  try {
+    var st = fs.statSync(filePath);
+    if (st.isFile()) return st;
+  } catch (e) {}
+  return null;
+}
+
+/**
+ * Detects numbered frames belonging to an Image Sequence (e.g., render_0001.exr .. render_0120.exr).
+ */
+function detectImageSequenceFrames(firstFramePath, itemDisplayName, isMarkedNonStill) {
+  var ext = path.extname(firstFramePath);
+  if (!SEQ_FRAME_EXTS[ext.toLowerCase()]) return null;
+
+  var base = path.basename(firstFramePath, ext);
+  var match = /^(.*?)(\d{2,8})$/.exec(base);
+  if (!match) return null;
+
+  // Avoid treating ordinary single photos (IMG_1234.JPG) as sequences unless Premiere marks
+  // the clip as non-still video stream OR the clip name in Premiere indicates a sequence/range
+  var nameLooksSequential = Boolean(
+    itemDisplayName &&
+    (/\[\d+\s*-\s*\d+\]/.test(itemDisplayName) || itemDisplayName.toLowerCase().indexOf("sequence") !== -1)
+  );
+  if (!isMarkedNonStill && !nameLooksSequential) {
+    return null;
+  }
+
+  var prefix = match[1];
+  var digitLen = match[2].length;
+  var dir = path.dirname(firstFramePath);
+  var entries = [];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (e) {
+    return null;
+  }
+
+  var frames = [];
+  var lowerExt = ext.toLowerCase();
+  for (var i = 0; i < entries.length; i++) {
+    var fname = entries[i];
+    if (path.extname(fname).toLowerCase() !== lowerExt) continue;
+    var fbase = fname.slice(0, fname.length - ext.length);
+    if (fbase.indexOf(prefix) !== 0) continue;
+    var tail = fbase.slice(prefix.length);
+    if (/^\d+$/.test(tail) && (tail.length === digitLen || tail.length >= 2)) {
+      frames.push(path.join(dir, fname));
+    }
+  }
+
+  frames.sort();
+  if (frames.length <= 1) return null;
+  return frames;
+}
+
+/**
+ * Detects camera sidecars (.xmp, .braw.sidecar, .RMD) and spanned RED R3D chunks (_002.R3D...)
+ * using a single directory read so case-insensitive filesystems (macOS APFS / Windows) never double-match.
+ */
+function detectSidecarAndSpannedFiles(mediaPath) {
+  var extras = [];
+  if (!mediaPath) return extras;
+  var dir = path.dirname(mediaPath);
+  var mediaFileName = path.basename(mediaPath);
+  var mediaFileLower = mediaFileName.toLowerCase();
+  var ext = path.extname(mediaFileName);
+  var baseNoExt = mediaFileName.slice(0, mediaFileName.length - ext.length);
+  var baseNoExtLower = baseNoExt.toLowerCase();
+
+  var isSpannedR3dFirst = ext.toLowerCase() === ".r3d" && /_001$/i.test(baseNoExt);
+  var r3dPrefixLower = isSpannedR3dFirst ? baseNoExtLower.slice(0, -4) : "";
+
+  var siblings = [];
+  try {
+    siblings = fs.readdirSync(dir);
+  } catch (eDir) {
+    return extras;
+  }
+
+  for (var i = 0; i < siblings.length; i++) {
+    var sib = siblings[i];
+    var sibLower = sib.toLowerCase();
+    if (sibLower === mediaFileLower) continue;
+
+    // 1. Check clip.xmp or clip.mp4.xmp or clip.braw.sidecar
+    var matchedSidecar = false;
+    if (sibLower.indexOf(baseNoExtLower + ".") === 0) {
+      var tailFromStem = sibLower.slice(baseNoExtLower.length); // e.g. ".xmp" or ".braw.sidecar" or ".mp4.xmp"
+      var lastDotExt = path.extname(sibLower);
+      if (
+        SIDECAR_EXTS_MAP[tailFromStem] ||
+        tailFromStem === ".braw.sidecar" ||
+        (sibLower.indexOf(mediaFileLower + ".") === 0 && SIDECAR_EXTS_MAP[lastDotExt])
+      ) {
+        matchedSidecar = true;
+      }
+    }
+
+    // 2. Check spanned RED R3D chunks (_002.R3D, _003.R3D...)
+    var matchedR3dChunk = false;
+    if (isSpannedR3dFirst && sibLower.indexOf(r3dPrefixLower + "_") === 0 && /\.r3d$/i.test(sibLower)) {
+      matchedR3dChunk = true;
+    }
+
+    if (matchedSidecar || matchedR3dChunk) {
+      var fullSib = path.join(dir, sib);
+      if (safeStat(fullSib)) {
+        extras.push(fullSib);
+      }
+    }
+  }
+
+  return extras;
+}
+
+/**
+ * Resolves the relative target directory inside the package folder for a given ProjectItem.
+ */
+function computeItemTargetRelDir(item, options) {
+  var folderMode = options.folderMode || "premiere_bins";
+  var useMediaSubfolder = Boolean(options.useMediaSubfolder);
+  var mediaSubfolderName = sanitizeSegment(options.mediaSubfolderName || "Media", "Media");
+  var rootLooseFolderName = sanitizeSegment(options.rootMediaFolderName || "_Root_Media", "_Root_Media");
+
+  var segments = [];
+  if (useMediaSubfolder) {
+    segments.push(mediaSubfolderName);
+  }
+
+  var binSegments = [];
+  if (Array.isArray(item.binPath)) {
+    for (var i = 0; i < item.binPath.length; i++) {
+      binSegments.push(sanitizeSegment(item.binPath[i], "Bin"));
+    }
+  }
+
+  var category = classifyMediaCategory(item.mediaPath || item.name || "");
+
+  if (folderMode === "media_type") {
+    var catFolderMap = {
+      "Video": "01_Video",
+      "Audio": "02_Audio",
+      "Images": "03_Images",
+      "Graphics_AE": "04_Graphics_AE",
+      "Other_Media": "05_Other"
+    };
+    segments.push(catFolderMap[category] || "05_Other");
+  } else if (folderMode === "bins_plus_type") {
+    if (binSegments.length > 0) {
+      for (var b = 0; b < binSegments.length; b++) segments.push(binSegments[b]);
+    } else if (!useMediaSubfolder) {
+      segments.push(rootLooseFolderName);
+    }
+    segments.push(category);
+  } else {
+    // Default: "premiere_bins" — Exact Premiere Bin Hierarchy!
+    if (binSegments.length > 0) {
+      for (var j = 0; j < binSegments.length; j++) segments.push(binSegments[j]);
+    } else {
+      // Item sits loose at the top level of Premiere's Project Panel
+      if (!useMediaSubfolder) {
+        segments.push(rootLooseFolderName);
+      }
+    }
+  }
+
+  return segments.join("/");
+}
+
+/**
+ * Checks whether an item passes the user's selected Scope filter.
+ */
+function isItemInScope(item, options, activeSequenceId) {
+  var scopeMode = options.scopeMode || "all";
+  if (scopeMode === "all") return true;
+
+  var usedSeqs = Array.isArray(item.usedInSequenceIds) ? item.usedInSequenceIds : [];
+  if (usedSeqs.length === 0) return false;
+
+  if (scopeMode === "used_all_sequences") {
+    return true;
+  }
+  if (scopeMode === "active_sequence") {
+    if (!activeSequenceId) return false;
+    return usedSeqs.indexOf(activeSequenceId) !== -1;
+  }
+  if (scopeMode === "selected_sequences") {
+    var selected = Array.isArray(options.selectedSequenceIds) ? options.selectedSequenceIds : [];
+    for (var i = 0; i < selected.length; i++) {
+      if (usedSeqs.indexOf(selected[i]) !== -1) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Allocates a collision-safe relative destination file path.
+ * If another DIFFERENT physical source file already claimed "01_Cam/C0001.MP4",
+ * disambiguates to "01_Cam/C0001_02.MP4", "01_Cam/C0001_03.MP4", etc.
+ */
+function allocateTargetRelPath(desiredRelDir, fileName, sourceKey, claimedRelPaths) {
+  var safeFileName = sanitizeSegment(fileName, "media_file");
+  var ext = path.extname(safeFileName);
+  var stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
+
+  var candidateRel = desiredRelDir ? (desiredRelDir + "/" + safeFileName) : safeFileName;
+  var lookupKey = candidateRel.toLowerCase();
+
+  if (!claimedRelPaths[lookupKey] || claimedRelPaths[lookupKey] === sourceKey) {
+    var wasCollision = false;
+    claimedRelPaths[lookupKey] = sourceKey;
+    return { relPath: candidateRel, renamed: wasCollision, finalFileName: safeFileName };
+  }
+
+  var counter = 2;
+  while (counter < 10000) {
+    var suffix = counter < 10 ? ("0" + counter) : String(counter);
+    var nextName = stem + "_" + suffix + ext;
+    var nextRel = desiredRelDir ? (desiredRelDir + "/" + nextName) : nextName;
+    var nextKey = nextRel.toLowerCase();
+    if (!claimedRelPaths[nextKey] || claimedRelPaths[nextKey] === sourceKey) {
+      claimedRelPaths[nextKey] = sourceKey;
+      return { relPath: nextRel, renamed: true, finalFileName: nextName };
+    }
+    counter++;
+  }
+
+  throw new Error("Dosya adı çakışması çözülemedi: " + fileName);
+}
+
+/**
+ * Builds a complete, verifiable Packaging Plan (used for both Dry-Run Tree Preview and Execution).
+ */
+function buildPackagePlan(scanData, userOptions) {
+  var options = Object.assign({
+    destinationBaseDir: "",
+    packageName: "",
+    folderMode: "premiere_bins",        // "premiere_bins" | "bins_plus_type" | "media_type"
+    useMediaSubfolder: false,           // false = Bins directly next to .prproj, true = inside Media/
+    mediaSubfolderName: "Media",
+    rootMediaFolderName: "_Root_Media",
+    scopeMode: "all",                   // "all" | "used_all_sequences" | "active_sequence" | "selected_sequences"
+    selectedSequenceIds: [],
+    includeProxies: false,
+    includeImageSequences: true,
+    includeSidecars: true,
+    includeMogrtMedia: true,
+    createEmptyBins: false,
+    duplicateAcrossBins: false,         // false = copy physical file once even if duplicated in multiple bins
+    normalizeScratchDisks: true,
+    trimUnusedFromPackagedPrproj: false
+  }, userOptions || {});
+
+  var rawProjectBaseName = String(scanData.projectName || "Project").replace(/\.prproj$/i, "");
+  var defaultPkgName = sanitizeSegment(rawProjectBaseName + "_Packaged", "Project_Packaged");
+  var packageFolderName = sanitizeSegment(options.packageName || defaultPkgName, defaultPkgName);
+  var prprojFileName = sanitizeSegment(rawProjectBaseName, "Project") + ".prproj";
+
+  var packageRootDir = options.destinationBaseDir
+    ? path.join(path.resolve(options.destinationBaseDir), packageFolderName)
+    : path.join("/Preview", packageFolderName);
+
+  var packagedPrprojPath = path.join(packageRootDir, prprojFileName);
+
+  var prprojMeta = scanData.isSaved && scanData.projectPath
+    ? inspectPrprojMediaMetadata(scanData.projectPath)
+    : { allMediaPaths: [], nonStillPaths: {}, mogrtPaths: [] };
+
+  // Filter items in scope
+  var rawItems = Array.isArray(scanData.items) ? scanData.items : [];
+  var scopedItems = [];
+  var keptNodeIds = [];
+
+  for (var i = 0; i < rawItems.length; i++) {
+    var it = rawItems[i];
+    if (it.isSequence || it.kind === "sequence") continue;
+    if (!isItemInScope(it, options, scanData.activeSequenceId)) continue;
+    scopedItems.push(it);
+    if (it.nodeId) keptNodeIds.push(it.nodeId);
+  }
+
+  // Sort scoped items so items used in sequences & deeper/named bins get priority when deduplicating
+  scopedItems.sort(function (a, b) {
+    var aUsed = (a.usedInSequenceIds && a.usedInSequenceIds.length > 0) ? 1 : 0;
+    var bUsed = (b.usedInSequenceIds && b.usedInSequenceIds.length > 0) ? 1 : 0;
+    if (aUsed !== bUsed) return bUsed - aUsed;
+    var aHasBin = (a.binPath && a.binPath.length > 0) ? 1 : 0;
+    var bHasBin = (b.binPath && b.binPath.length > 0) ? 1 : 0;
+    return bHasBin - aHasBin;
+  });
+
+  var claimedRelPaths = {}; // relPathLower -> sourceKey
+  var primaryTransferBySourceKey = {}; // sourceKey -> transferRecord
+  var transfers = []; // Array of file copy operations
+  var offlineItems = [];
+  var syntheticSkippedCount = 0;
+  var deduplicatedRefsCount = 0;
+  var collisionRenamedCount = 0;
+
+  function addTransfer(srcPath, desiredRelDir, role, ownerItemName, allowDuplicateCopyForBin) {
+    var sKey = normalizePathKey(srcPath);
+    if (!sKey) return null;
+
+    if (primaryTransferBySourceKey[sKey] && !allowDuplicateCopyForBin) {
+      deduplicatedRefsCount++;
+      return primaryTransferBySourceKey[sKey];
+    }
+
+    var st = safeStat(srcPath);
+    if (!st) {
+      return null;
+    }
+
+    var alloc = allocateTargetRelPath(
+      desiredRelDir,
+      path.basename(srcPath),
+      allowDuplicateCopyForBin ? (sKey + "::" + desiredRelDir) : sKey,
+      claimedRelPaths
+    );
+    if (alloc.renamed) {
+      collisionRenamedCount++;
+    }
+
+    var destAbsPath = path.join(packageRootDir, alloc.relPath.split("/").join(path.sep));
+    var rec = {
+      sourcePath: srcPath,
+      sourceKey: sKey,
+      relPath: alloc.relPath,
+      destPath: destAbsPath,
+      sizeBytes: st.size,
+      mtimeMs: st.mtimeMs,
+      role: role, // "media" | "proxy" | "sequence_frame" | "sidecar" | "mogrt"
+      itemName: ownerItemName || path.basename(srcPath),
+      renamedOnCollision: alloc.renamed,
+      isSecondaryBinDuplicate: Boolean(primaryTransferBySourceKey[sKey])
+    };
+
+    transfers.push(rec);
+    if (!primaryTransferBySourceKey[sKey]) {
+      primaryTransferBySourceKey[sKey] = rec;
+    }
+    return rec;
+  }
+
+  for (var idx = 0; idx < scopedItems.length; idx++) {
+    var item = scopedItems[idx];
+    if (!item.mediaPath || !looksLikeRealFilePath(item.mediaPath)) {
+      // Synthetic items (Adjustment Layer, Color Matte, Bars & Tone, Universal Counting Leader, Titles)
+      syntheticSkippedCount++;
+      continue;
+    }
+
+    var srcStat = safeStat(item.mediaPath);
+    if (!srcStat || item.isOffline) {
+      offlineItems.push({
+        name: item.name,
+        binPath: item.binPath || [],
+        mediaPath: item.mediaPath
+      });
+      continue;
+    }
+
+    var itemRelDir = computeItemTargetRelDir(item, options);
+    var srcKey = normalizePathKey(item.mediaPath);
+    var alreadyCopied = Boolean(primaryTransferBySourceKey[srcKey]);
+
+    if (alreadyCopied && !options.duplicateAcrossBins) {
+      deduplicatedRefsCount++;
+    } else {
+      // Check if this item is an Image Sequence
+      var seqFrames = null;
+      if (options.includeImageSequences) {
+        seqFrames = detectImageSequenceFrames(
+          item.mediaPath,
+          item.name,
+          Boolean(prprojMeta.nonStillPaths[srcKey])
+        );
+      }
+
+      if (seqFrames && seqFrames.length > 1) {
+        // Place image sequence into its own clean subfolder inside the Bin
+        var seqFolderName = sanitizeSegment(
+          String(item.name || path.basename(item.mediaPath, path.extname(item.mediaPath))).replace(/\.[^.]+$/, ""),
+          "ImageSequence"
+        );
+        var seqRelDir = itemRelDir ? (itemRelDir + "/" + seqFolderName) : seqFolderName;
+        for (var f = 0; f < seqFrames.length; f++) {
+          addTransfer(
+            seqFrames[f],
+            seqRelDir,
+            f === 0 ? "media" : "sequence_frame",
+            item.name,
+            options.duplicateAcrossBins && alreadyCopied
+          );
+        }
+      } else {
+        var mainRec = addTransfer(
+          item.mediaPath,
+          itemRelDir,
+          "media",
+          item.name,
+          options.duplicateAcrossBins && alreadyCopied
+        );
+
+        // Sidecars & Spanned R3D chunks go right next to the media file in the same Bin folder
+        if (mainRec && options.includeSidecars) {
+          var sidecars = detectSidecarAndSpannedFiles(item.mediaPath);
+          for (var sc = 0; sc < sidecars.length; sc++) {
+            addTransfer(sidecars[sc], itemRelDir, "sidecar", item.name, false);
+          }
+        }
+      }
+    }
+
+    // Proxies
+    if (options.includeProxies && item.hasProxy && item.proxyPath && looksLikeRealFilePath(item.proxyPath)) {
+      if (safeStat(item.proxyPath)) {
+        var binSub = (Array.isArray(item.binPath) && item.binPath.length > 0)
+          ? item.binPath.map(function (seg) { return sanitizeSegment(seg, "Bin"); }).join("/")
+          : sanitizeSegment(options.rootMediaFolderName || "_Root_Media", "_Root_Media");
+        var proxyRelDir = "_Proxies/" + binSub;
+        addTransfer(item.proxyPath, proxyRelDir, "proxy", item.name + " (Proxy)", false);
+      }
+    }
+  }
+
+  // Hidden MOGRT / Capsule Media referenced inside .prproj XML
+  if (options.includeMogrtMedia && prprojMeta.mogrtPaths.length > 0) {
+    for (var m = 0; m < prprojMeta.mogrtPaths.length; m++) {
+      var mogrtSrc = prprojMeta.mogrtPaths[m];
+      var mKey = normalizePathKey(mogrtSrc);
+      if (primaryTransferBySourceKey[mKey]) continue;
+      if (!safeStat(mogrtSrc)) continue;
+
+      // Preserve subfolder inside "Motion Graphics Template Media" if present so capsule structure stays intact
+      var marker = "Motion Graphics Template Media";
+      var mIdx = mogrtSrc.indexOf(marker);
+      var subRel = "_Motion_Graphics_Media";
+      if (mIdx !== -1) {
+        var after = mogrtSrc.slice(mIdx + marker.length).replace(/^[\/\\]+/, "");
+        var subDir = path.dirname(after);
+        if (subDir && subDir !== ".") {
+          var cleanParts = subDir.split(/[\/\\]+/).map(function (p) { return sanitizeSegment(p, "Capsule"); });
+          subRel = "_Motion_Graphics_Media/" + cleanParts.join("/");
+        }
+      }
+      addTransfer(mogrtSrc, subRel, "mogrt", path.basename(mogrtSrc), false);
+    }
+  }
+
+  // Empty Bins (if user wants Premiere's full folder template created even for empty bins)
+  var emptyBinRelDirs = [];
+  if (options.createEmptyBins && options.folderMode !== "media_type" && Array.isArray(scanData.bins)) {
+    var existingDirs = {};
+    for (var t = 0; t < transfers.length; t++) {
+      var dirPart = path.posix.dirname(transfers[t].relPath);
+      if (dirPart && dirPart !== ".") {
+        var acc = "";
+        var segs = dirPart.split("/");
+        for (var sg = 0; sg < segs.length; sg++) {
+          acc = acc ? (acc + "/" + segs[sg]) : segs[sg];
+          existingDirs[acc.toLowerCase()] = true;
+        }
+      }
+    }
+
+    for (var bIdx = 0; bIdx < scanData.bins.length; bIdx++) {
+      var binObj = scanData.bins[bIdx];
+      if (!Array.isArray(binObj.binPath) || binObj.binPath.length === 0) continue;
+      var parts = [];
+      if (options.useMediaSubfolder) {
+        parts.push(sanitizeSegment(options.mediaSubfolderName || "Media", "Media"));
+      }
+      for (var bp = 0; bp < binObj.binPath.length; bp++) {
+        parts.push(sanitizeSegment(binObj.binPath[bp], "Bin"));
+      }
+      var relBinDir = parts.join("/");
+      if (!existingDirs[relBinDir.toLowerCase()]) {
+        existingDirs[relBinDir.toLowerCase()] = true;
+        emptyBinRelDirs.push(relBinDir);
+      }
+    }
+  }
+
+  // Calculate summary stats & build hierarchical folder tree for UI preview
+  var totalBytes = 0;
+  var countsByRole = {
+    media: 0,
+    proxy: 0,
+    sequence_frame: 0,
+    sidecar: 0,
+    mogrt: 0
+  };
+
+  for (var tr = 0; tr < transfers.length; tr++) {
+    totalBytes += transfers[tr].sizeBytes;
+    var r = transfers[tr].role;
+    countsByRole[r] = (countsByRole[r] || 0) + 1;
+  }
+
+  var tree = buildPreviewTree(packageFolderName, prprojFileName, transfers, emptyBinRelDirs);
+
+  // Check destination disk free space if Node >= 18.15 (fs.statfsSync)
+  var freeDiskBytes = null;
+  if (options.destinationBaseDir && typeof fs.statfsSync === "function") {
+    try {
+      var checkDir = options.destinationBaseDir;
+      while (checkDir && !fs.existsSync(checkDir)) {
+        var parent = path.dirname(checkDir);
+        if (parent === checkDir) break;
+        checkDir = parent;
+      }
+      if (checkDir && fs.existsSync(checkDir)) {
+        var sfs = fs.statfsSync(checkDir);
+        freeDiskBytes = Number(sfs.bavail) * Number(sfs.bsize);
+      }
+    } catch (eStatFs) {}
+  }
+
+  return {
+    options: options,
+    packageFolderName: packageFolderName,
+    packageRootDir: packageRootDir,
+    prprojFileName: prprojFileName,
+    packagedPrprojPath: packagedPrprojPath,
+    sourcePrprojPath: scanData.projectPath || "",
+    isProjectSaved: Boolean(scanData.isSaved),
+    transfers: transfers,
+    primaryTransferBySourceKey: primaryTransferBySourceKey,
+    emptyBinRelDirs: emptyBinRelDirs,
+    offlineItems: offlineItems,
+    keptNodeIds: keptNodeIds,
+    stats: {
+      totalFiles: transfers.length,
+      totalBytes: totalBytes,
+      freeDiskBytes: freeDiskBytes,
+      countsByRole: countsByRole,
+      offlineCount: offlineItems.length,
+      deduplicatedRefsCount: deduplicatedRefsCount,
+      collisionRenamedCount: collisionRenamedCount,
+      syntheticSkippedCount: syntheticSkippedCount,
+      emptyBinsCreatedCount: emptyBinRelDirs.length
+    },
+    tree: tree
+  };
+}
+
+/**
+ * Builds a clean nested tree model for rendering the interactive Folder Preview in UI & HTML report.
+ */
+function buildPreviewTree(packageFolderName, prprojFileName, transfers, emptyBinRelDirs) {
+  var root = {
+    name: packageFolderName,
+    kind: "folder",
+    sizeBytes: 0,
+    fileCount: 0,
+    childrenMap: {},
+    children: []
+  };
+
+  // Add packaged .prproj at root
+  root.childrenMap["__file__" + prprojFileName] = {
+    name: prprojFileName,
+    kind: "prproj",
+    sizeBytes: 0,
+    role: "project"
+  };
+
+  function ensureFolderChain(relDir) {
+    if (!relDir || relDir === ".") return root;
+    var parts = relDir.split("/");
+    var curr = root;
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (!seg) continue;
+      var key = "__dir__" + seg.toLowerCase();
+      if (!curr.childrenMap[key]) {
+        curr.childrenMap[key] = {
+          name: seg,
+          kind: "folder",
+          sizeBytes: 0,
+          fileCount: 0,
+          childrenMap: {},
+          children: []
+        };
+      }
+      curr = curr.childrenMap[key];
+    }
+    return curr;
+  }
+
+  for (var e = 0; e < emptyBinRelDirs.length; e++) {
+    ensureFolderChain(emptyBinRelDirs[e]);
+  }
+
+  for (var i = 0; i < transfers.length; i++) {
+    var t = transfers[i];
+    var dirName = path.posix.dirname(t.relPath);
+    var baseName = path.posix.basename(t.relPath);
+    var folderNode = ensureFolderChain(dirName === "." ? "" : dirName);
+    folderNode.childrenMap["__file__" + baseName.toLowerCase()] = {
+      name: baseName,
+      kind: "file",
+      role: t.role,
+      sizeBytes: t.sizeBytes,
+      renamedOnCollision: t.renamedOnCollision
+    };
+
+    // Bubble up sizes & counts
+    var walkParts = (dirName === "." ? "" : dirName).split("/");
+    root.sizeBytes += t.sizeBytes;
+    root.fileCount += 1;
+    var cursor = root;
+    for (var w = 0; w < walkParts.length; w++) {
+      if (!walkParts[w]) continue;
+      var dKey = "__dir__" + walkParts[w].toLowerCase();
+      if (cursor.childrenMap[dKey]) {
+        cursor = cursor.childrenMap[dKey];
+        cursor.sizeBytes += t.sizeBytes;
+        cursor.fileCount += 1;
+      }
+    }
+  }
+
+  function finalizeNode(node) {
+    if (!node.childrenMap) return node;
+    var keys = Object.keys(node.childrenMap);
+    var list = [];
+    for (var k = 0; k < keys.length; k++) {
+      list.push(finalizeNode(node.childrenMap[keys[k]]));
+    }
+    list.sort(function (a, b) {
+      var rank = function (n) {
+        if (n.kind === "prproj") return 0;
+        if (n.kind === "folder") return 1;
+        return 2;
+      };
+      var ra = rank(a);
+      var rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return a.name.localeCompare(b.name, "tr", { numeric: true, sensitivity: "base" });
+    });
+    delete node.childrenMap;
+    node.children = list;
+    return node;
+  }
+
+  return finalizeNode(root);
+}
+
+/**
+ * Surgically rewrites <Media> paths (<FilePath>, <ActualMediaFilePath>, <RelativePath>),
+ * <project.settings.lastknowngoodprojectpath>, and <ScratchDiskSettings> in a .prproj file,
+ * saving a valid gzip-compressed .prproj at destPrprojPath without touching binary hashes or entities.
+ */
+function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySourceKey, options) {
+  var xml = readPrprojXmlString(sourcePrprojPath);
+  if (!xml) {
+    throw new Error("Kaynak .prproj dosyası okunamadı: " + sourcePrprojPath);
+  }
+
+  var prprojDir = path.dirname(destPrprojPath);
+  var rewrittenMediaBlocks = 0;
+
+  var updatedXml = xml.replace(/<Media\b([^>]*)>([\s\S]*?)<\/Media>/g, function (fullBlock, attrs, body) {
+    var fpMatch = /<FilePath>([\s\S]*?)<\/FilePath>/.exec(body);
+    var afpMatch = /<ActualMediaFilePath>([\s\S]*?)<\/ActualMediaFilePath>/.exec(body);
+
+    var matchedRec = null;
+    if (fpMatch) {
+      var decodedFp = decodeXmlEntities(fpMatch[1].trim());
+      if (looksLikeRealFilePath(decodedFp)) {
+        matchedRec = primaryTransferBySourceKey[normalizePathKey(decodedFp)] || null;
+      }
+    }
+    if (!matchedRec && afpMatch) {
+      var decodedAfp = decodeXmlEntities(afpMatch[1].trim());
+      if (looksLikeRealFilePath(decodedAfp)) {
+        matchedRec = primaryTransferBySourceKey[normalizePathKey(decodedAfp)] || null;
+      }
+    }
+
+    if (!matchedRec) {
+      return fullBlock;
+    }
+
+    rewrittenMediaBlocks++;
+    var newAbsPath = matchedRec.destPath;
+    var relFromPrproj = path.relative(prprojDir, newAbsPath).split(path.sep).join("/");
+    if (relFromPrproj.indexOf("./") !== 0 && relFromPrproj.indexOf("../") !== 0) {
+      relFromPrproj = "./" + relFromPrproj;
+    }
+    if (process.platform === "win32") {
+      relFromPrproj = relFromPrproj.replace(/\//g, "\\");
+    }
+
+    var escapedAbs = encodeXmlEntities(newAbsPath);
+    var escapedRel = encodeXmlEntities(relFromPrproj);
+
+    var newBody = body;
+    if (/<FilePath>[\s\S]*?<\/FilePath>/.test(newBody)) {
+      newBody = newBody.replace(/<FilePath>[\s\S]*?<\/FilePath>/, "<FilePath>" + escapedAbs + "</FilePath>");
+    }
+    if (/<ActualMediaFilePath>[\s\S]*?<\/ActualMediaFilePath>/.test(newBody)) {
+      newBody = newBody.replace(
+        /<ActualMediaFilePath>[\s\S]*?<\/ActualMediaFilePath>/,
+        "<ActualMediaFilePath>" + escapedAbs + "</ActualMediaFilePath>"
+      );
+    }
+    if (/<RelativePath>[\s\S]*?<\/RelativePath>/.test(newBody)) {
+      newBody = newBody.replace(
+        /<RelativePath>[\s\S]*?<\/RelativePath>/,
+        "<RelativePath>" + escapedRel + "</RelativePath>"
+      );
+    } else if (/<FilePath>[\s\S]*?<\/FilePath>/.test(newBody)) {
+      newBody = newBody.replace(
+        /(<FilePath>[\s\S]*?<\/FilePath>)/,
+        "$1\n\t\t<RelativePath>" + escapedRel + "</RelativePath>"
+      );
+    }
+
+    return "<Media" + attrs + ">" + newBody + "</Media>";
+  });
+
+  // Update lastknowngoodprojectpath
+  var escapedDestPrproj = encodeXmlEntities(destPrprojPath);
+  updatedXml = updatedXml.replace(
+    /<project\.settings\.lastknowngoodprojectpath>[\s\S]*?<\/project\.settings\.lastknowngoodprojectpath>/g,
+    "<project.settings.lastknowngoodprojectpath>" + escapedDestPrproj + "</project.settings.lastknowngoodprojectpath>"
+  );
+
+  // Normalize ScratchDiskSettings to SameAsProject so previews, autosaves & MOGRTs stay portable
+  if (!options || options.normalizeScratchDisks !== false) {
+    updatedXml = updatedXml.replace(
+      /<ScratchDiskSettings\b([^>]*)>([\s\S]*?)<\/ScratchDiskSettings>/g,
+      function (_, sAttrs, sBody) {
+        var patched = sBody.replace(
+          /<([A-Za-z]+Location0)>[\s\S]*?<\/\1>/g,
+          "<$1>SameAsProject</$1>"
+        );
+        return "<ScratchDiskSettings" + sAttrs + ">" + patched + "</ScratchDiskSettings>";
+      }
+    );
+  }
+
+  var compressed = zlib.gzipSync(Buffer.from(updatedXml, "utf8"));
+  fs.mkdirSync(path.dirname(destPrprojPath), { recursive: true });
+  fs.writeFileSync(destPrprojPath, compressed);
+
+  // Verify round-trip decompression immediately
+  var verifyXml = zlib.gunzipSync(fs.readFileSync(destPrprojPath)).toString("utf8");
+  if (verifyXml.indexOf("<PremiereData") === -1) {
+    throw new Error("Yazılan .prproj doğrulama kontrolünden geçemedi.");
+  }
+
+  return {
+    rewrittenMediaBlocks: rewrittenMediaBlocks,
+    prprojBytes: compressed.length
+  };
+}
+
+/**
+ * Copies a single file asynchronously using APFS Copy-on-Write fast clone when possible,
+ * falling back to streamed copying with live byte progress and preserving mtime.
+ */
+function copyFileVerifiedAsync(srcPath, destPath, expectedBytes, onChunkBytes, abortSignal) {
+  return new Promise(function (resolve, reject) {
+    if (abortSignal && abortSignal.aborted) {
+      return reject(new Error("Paketleme kullanıcı tarafından iptal edildi."));
+    }
+
+    try {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    } catch (eDir) {
+      return reject(eDir);
+    }
+
+    // Fast path: try copyFile with COPYFILE_FICLONE on macOS APFS (instantaneous on same volume)
+    // Only use instant clone for files <= 64MB or try non-destructive copyFile first if on same device
+    var canTryClone = fs.constants && typeof fs.constants.COPYFILE_FICLONE === "number";
+    if (canTryClone) {
+      try {
+        var srcDev = fs.statSync(srcPath).dev;
+        var dstDev = fs.statSync(path.dirname(destPath)).dev;
+        if (srcDev === dstDev) {
+          fs.copyFile(srcPath, destPath, fs.constants.COPYFILE_FICLONE, function (cloneErr) {
+            if (!cloneErr) {
+              try {
+                var srcSt = fs.statSync(srcPath);
+                var dstSt = fs.statSync(destPath);
+                if (dstSt.size === srcSt.size) {
+                  try { fs.utimesSync(destPath, srcSt.atime, srcSt.mtime); } catch (eUt) {}
+                  if (onChunkBytes) onChunkBytes(dstSt.size);
+                  return resolve(dstSt.size);
+                }
+              } catch (eVer) {}
+            }
+            streamCopy();
+          });
+          return;
+        }
+      } catch (eDev) {}
+    }
+
+    streamCopy();
+
+    function streamCopy() {
+      var readStream = fs.createReadStream(srcPath, { highWaterMark: 1024 * 1024 });
+      var writeStream = fs.createWriteStream(destPath);
+      var settled = false;
+
+      function fail(err) {
+        if (settled) return;
+        settled = true;
+        try { readStream.destroy(); } catch (e1) {}
+        try { writeStream.destroy(); } catch (e2) {}
+        try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch (e3) {}
+        reject(err);
+      }
+
+      readStream.on("data", function (chunk) {
+        if (abortSignal && abortSignal.aborted) {
+          return fail(new Error("Paketleme kullanıcı tarafından iptal edildi."));
+        }
+        if (onChunkBytes) onChunkBytes(chunk.length);
+      });
+
+      readStream.on("error", fail);
+      writeStream.on("error", fail);
+
+      writeStream.on("finish", function () {
+        if (settled) return;
+        settled = true;
+        try {
+          var srcSt = fs.statSync(srcPath);
+          var dstSt = fs.statSync(destPath);
+          if (expectedBytes !== undefined && dstSt.size !== srcSt.size) {
+            return reject(new Error("Boyut doğrulama hatası: " + path.basename(destPath)));
+          }
+          try { fs.utimesSync(destPath, srcSt.atime, srcSt.mtime); } catch (eUt) {}
+          resolve(dstSt.size);
+        } catch (verErr) {
+          reject(verErr);
+        }
+      });
+
+      readStream.pipe(writeStream);
+    }
+  });
+}
+
+function formatBytesHuman(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  var units = ["B", "KB", "MB", "GB", "TB"];
+  var idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  var val = bytes / Math.pow(1024, idx);
+  return (idx === 0 ? String(val) : val.toFixed(idx >= 3 ? 2 : 1)) + " " + units[idx];
+}
+
+function generateHtmlReport(plan, rewriteStats, durationMs) {
+  function esc(s) {
+    return encodeXmlEntities(String(s || ""));
+  }
+
+  function renderTreeHtml(node, depth) {
+    var icon = node.kind === "prproj" ? "🎬" : (node.kind === "folder" ? "📁" : "📄");
+    var meta = node.kind === "folder"
+      ? (" <span class='muted'>(" + node.fileCount + " dosya, " + formatBytesHuman(node.sizeBytes) + ")</span>")
+      : (node.kind === "file" ? (" <span class='muted'>" + formatBytesHuman(node.sizeBytes) + "</span>") : " <span class='badge'>Premiere Project</span>");
+    var html = "<div class='row' style='padding-left:" + (depth * 18) + "px'>" + icon + " <strong>" + esc(node.name) + "</strong>" + meta + "</div>";
+    if (node.children && node.children.length > 0) {
+      for (var i = 0; i < node.children.length; i++) {
+        html += renderTreeHtml(node.children[i], depth + 1);
+      }
+    }
+    return html;
+  }
+
+  var offlineHtml = "";
+  if (plan.offlineItems.length > 0) {
+    offlineHtml = "<h2>⚠️ Eksik / Offline Medyalar (" + plan.offlineItems.length + ")</h2><ul>";
+    for (var o = 0; o < plan.offlineItems.length; o++) {
+      offlineHtml += "<li><strong>" + esc(plan.offlineItems[o].name) + "</strong> — <code>" + esc(plan.offlineItems[o].mediaPath) + "</code></li>";
+    }
+    offlineHtml += "</ul>";
+  }
+
+  return [
+    "<!DOCTYPE html><html lang='tr'><head><meta charset='UTF-8'>",
+    "<title>Paket Raporu — " + esc(plan.packageFolderName) + "</title>",
+    "<style>",
+    "body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',sans-serif;background:#0d0f12;color:#e8ecf2;max-width:960px;margin:36px auto;padding:0 24px;line-height:1.55}",
+    "h1{font-size:22px;margin-bottom:6px} h2{font-size:16px;margin-top:28px;color:#9bb4ff}",
+    ".cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}",
+    ".card{background:#171a21;border:1px solid #262b36;border-radius:10px;padding:14px}",
+    ".card .k{font-size:12px;color:#8c95a6} .card .v{font-size:20px;font-weight:600;margin-top:4px}",
+    ".tree{background:#14171d;border:1px solid #242934;border-radius:10px;padding:16px;font-size:13px}",
+    ".row{padding:3px 0} .muted{color:#818a9b;font-size:12px} .badge{background:#1e3a5f;color:#8ac4ff;padding:2px 7px;border-radius:99px;font-size:11px}",
+    "code{color:#f2a65a;font-size:12px}",
+    "</style></head><body>",
+    "<h1>📦 BinPackager Pro — Proje Paketleme Raporu</h1>",
+    "<div class='muted'>Oluşturulma: " + esc(new Date().toLocaleString("tr-TR")) + " • Süre: " + ((durationMs / 1000).toFixed(1)) + " sn</div>",
+    "<div class='cards'>",
+    "<div class='card'><div class='k'>Paketlenen Dosya</div><div class='v'>" + plan.stats.totalFiles + "</div></div>",
+    "<div class='card'><div class='k'>Toplam Boyut</div><div class='v'>" + formatBytesHuman(plan.stats.totalBytes) + "</div></div>",
+    "<div class='card'><div class='k'>Güncellenen .prproj Medya Bağı</div><div class='v'>" + rewriteStats.rewrittenMediaBlocks + "</div></div>",
+    "<div class='card'><div class='k'>Offline / Atlanan</div><div class='v'>" + plan.stats.offlineCount + "</div></div>",
+    "</div>",
+    offlineHtml,
+    "<h2>📂 Paket Klasör Yapısı (Premiere Bin Hiyerarşisi)</h2>",
+    "<div class='tree'>" + renderTreeHtml(plan.tree, 0) + "</div>",
+    "</body></html>"
+  ].join("\n");
+}
+
+/**
+ * Executes a built Package Plan:
+ * 1. Creates directories (including empty bins if enabled)
+ * 2. Copies all media/proxies/frames/sidecars/MOGRTs with byte-size verification & progress callback
+ * 3. Rewrites packaged .prproj XML paths (<FilePath>, <ActualMediaFilePath>, <RelativePath>, ScratchDisks)
+ * 4. Writes package-manifest.json & Paket_Raporu.html
+ */
+async function executePackagePlan(plan, hooks) {
+  var cb = hooks || {};
+  var onProgress = cb.onProgress || function () {};
+  var abortSignal = cb.abortSignal || null;
+  var sourcePrprojOverride = cb.sourcePrprojOverride || plan.sourcePrprojPath;
+
+  if (!sourcePrprojOverride || !fs.existsSync(sourcePrprojOverride)) {
+    throw new Error("Kaynak .prproj dosyası bulunamadı. Lütfen projeyi önce Premiere'de kaydedin.");
+  }
+
+  if (fs.existsSync(plan.packageRootDir)) {
+    var existingEntries = fs.readdirSync(plan.packageRootDir);
+    if (existingEntries.length > 0 && !plan.options.allowNonEmptyDestination) {
+      throw new Error("Hedef paket klasörü zaten var ve dolu: " + plan.packageRootDir + ". Lütfen paket adını değiştirin veya boş bir hedef seçin.");
+    }
+  }
+
+  var startedAt = Date.now();
+  fs.mkdirSync(plan.packageRootDir, { recursive: true });
+
+  // Create empty bin directories if requested
+  for (var e = 0; e < plan.emptyBinRelDirs.length; e++) {
+    var emptyDirAbs = path.join(plan.packageRootDir, plan.emptyBinRelDirs[e].split("/").join(path.sep));
+    fs.mkdirSync(emptyDirAbs, { recursive: true });
+  }
+
+  var totalBytes = plan.stats.totalBytes;
+  var totalFiles = plan.transfers.length;
+  var copiedBytes = 0;
+
+  for (var i = 0; i < totalFiles; i++) {
+    if (abortSignal && abortSignal.aborted) {
+      throw new Error("Paketleme kullanıcı tarafından iptal edildi.");
+    }
+
+    var item = plan.transfers[i];
+    onProgress({
+      phase: "copying",
+      fileIndex: i + 1,
+      totalFiles: totalFiles,
+      currentFile: item.relPath,
+      copiedBytes: copiedBytes,
+      totalBytes: totalBytes,
+      percent: totalBytes > 0 ? Math.min(96, Math.round((copiedBytes / totalBytes) * 95)) : Math.round(((i) / Math.max(1, totalFiles)) * 95)
+    });
+
+    await copyFileVerifiedAsync(
+      item.sourcePath,
+      item.destPath,
+      item.sizeBytes,
+      function (deltaBytes) {
+        copiedBytes += deltaBytes;
+        onProgress({
+          phase: "copying",
+          fileIndex: i + 1,
+          totalFiles: totalFiles,
+          currentFile: item.relPath,
+          copiedBytes: copiedBytes,
+          totalBytes: totalBytes,
+          percent: totalBytes > 0 ? Math.min(96, Math.round((copiedBytes / totalBytes) * 95)) : 95
+        });
+      },
+      abortSignal
+    );
+  }
+
+  onProgress({
+    phase: "rewriting_prproj",
+    fileIndex: totalFiles,
+    totalFiles: totalFiles,
+    currentFile: plan.prprojFileName,
+    copiedBytes: copiedBytes,
+    totalBytes: totalBytes,
+    percent: 97
+  });
+
+  var rewriteStats = rewritePrprojFile(
+    sourcePrprojOverride,
+    plan.packagedPrprojPath,
+    plan.primaryTransferBySourceKey,
+    plan.options
+  );
+
+  var durationMs = Date.now() - startedAt;
+
+  // Write manifest & HTML summary report
+  var manifestPath = path.join(plan.packageRootDir, "package-manifest.json");
+  var reportPath = path.join(plan.packageRootDir, "Paket_Raporu.html");
+
+  var manifestData = {
+    generator: "BinPackager Pro v1.0.0",
+    createdAt: new Date().toISOString(),
+    durationMs: durationMs,
+    sourceProject: plan.sourcePrprojPath,
+    packagedProject: plan.packagedPrprojPath,
+    folderMode: plan.options.folderMode,
+    scopeMode: plan.options.scopeMode,
+    stats: plan.stats,
+    rewrittenMediaBlocks: rewriteStats.rewrittenMediaBlocks,
+    offlineItems: plan.offlineItems,
+    files: plan.transfers.map(function (t) {
+      return {
+        relPath: t.relPath,
+        role: t.role,
+        sizeBytes: t.sizeBytes,
+        originalPath: t.sourcePath,
+        renamedOnCollision: t.renamedOnCollision
+      };
+    })
+  };
+
+  fs.writeFileSync(manifestPath, JSON.stringify(manifestData, null, 2), "utf8");
+  fs.writeFileSync(reportPath, generateHtmlReport(plan, rewriteStats, durationMs), "utf8");
+
+  onProgress({
+    phase: "completed",
+    fileIndex: totalFiles,
+    totalFiles: totalFiles,
+    currentFile: plan.prprojFileName,
+    copiedBytes: totalBytes,
+    totalBytes: totalBytes,
+    percent: 100
+  });
+
+  return {
+    packageRootDir: plan.packageRootDir,
+    packagedPrprojPath: plan.packagedPrprojPath,
+    reportPath: reportPath,
+    manifestPath: manifestPath,
+    copiedFiles: totalFiles,
+    copiedBytes: copiedBytes,
+    rewrittenMediaBlocks: rewriteStats.rewrittenMediaBlocks,
+    durationMs: durationMs
+  };
+}
+
+module.exports = {
+  normalizePathKey: normalizePathKey,
+  sanitizeSegment: sanitizeSegment,
+  formatBytesHuman: formatBytesHuman,
+  inspectPrprojMediaMetadata: inspectPrprojMediaMetadata,
+  buildPackagePlan: buildPackagePlan,
+  rewritePrprojFile: rewritePrprojFile,
+  executePackagePlan: executePackagePlan
+};
