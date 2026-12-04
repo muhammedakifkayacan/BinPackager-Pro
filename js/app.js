@@ -360,9 +360,25 @@
     el.unsavedBanner.classList.toggle("hidden", plan.isProjectSaved);
     if (plan.stats.offlineCount > 0) {
       el.offlineBanner.classList.remove("hidden");
+      var listHtml = "";
+      var maxPreview = Math.min(plan.offlineItems.length, 25);
+      for (var oi = 0; oi < maxPreview; oi++) {
+        var offIt = plan.offlineItems[oi];
+        var binLabel = (offIt.binPath && offIt.binPath.length > 0) ? (offIt.binPath.join(" / ") + " → ") : "";
+        listHtml +=
+          "<div class='offline-item'>" +
+          "<div><strong>" + escapeHtml(binLabel + offIt.name) + "</strong></div>" +
+          "<div class='offline-path'>" + escapeHtml(offIt.mediaPath) + "</div>" +
+          "</div>";
+      }
+      if (plan.offlineItems.length > maxPreview) {
+        listHtml += "<div class='offline-more'>… ve " + (plan.offlineItems.length - maxPreview) + " dosya daha</div>";
+      }
       el.offlineBannerText.innerHTML =
-        "<strong>" + plan.stats.offlineCount + " adet Offline (kayıp) medya algılandı.</strong> " +
-        "Kayıp dosyalar kopyalanamaz; paket raporu içinde listelenecektir.";
+        "<details class='offline-details'>" +
+        "<summary><strong>" + plan.stats.offlineCount + " adet diskte bulunamayan (Offline) dosya</strong> — ayrıntıları gör ▾</summary>" +
+        "<div class='offline-list'>" + listHtml + "</div>" +
+        "</details>";
     } else {
       el.offlineBanner.classList.add("hidden");
     }

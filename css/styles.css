@@ -175,6 +175,44 @@ html, body {
   color: #fca5a5;
 }
 
+.offline-details summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.offline-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.offline-list {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(239, 68, 68, 0.25);
+  max-height: 140px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.offline-item {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.offline-path {
+  font-family: "SF Mono", Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: #fecaca;
+  opacity: 0.85;
+  word-break: break-all;
+}
+
+.offline-more {
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+
 /* Cards */
 .panel-card {
   background: var(--bg-card);

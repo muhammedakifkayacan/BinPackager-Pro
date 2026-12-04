@@ -147,7 +147,12 @@ var BinPackagerHost = (function () {
     return "";
   }
 
-  function normalizeFsPath(rawPath) {
+  function normalizeMediaPath(rawPath) {
+    if (!rawPath) return "";
+    return String(rawPath);
+  }
+
+  function normalizeProjectPath(rawPath) {
     if (!rawPath) return "";
     var s = String(rawPath);
     if (!s) return "";
@@ -217,7 +222,7 @@ var BinPackagerHost = (function () {
       }
       var projPath = "";
       try {
-        projPath = normalizeFsPath(app.project.path);
+        projPath = normalizeProjectPath(app.project.path);
       } catch (eP) {}
       return okResult({
         hasProject: true,
@@ -249,7 +254,7 @@ var BinPackagerHost = (function () {
       }
       var currentPath = "";
       try {
-        currentPath = normalizeFsPath(app.project.path);
+        currentPath = normalizeProjectPath(app.project.path);
       } catch (eP) {}
       if (!currentPath || currentPath.toLowerCase().indexOf(".prproj") === -1) {
         return errResult("Proje henüz diske kaydedilmemiş. Lütfen önce Premiere Pro'da Cmd+S / Ctrl+S ile projeyi kaydedin.");
@@ -257,7 +262,7 @@ var BinPackagerHost = (function () {
       app.project.save();
       return okResult({
         saved: true,
-        projectPath: normalizeFsPath(app.project.path),
+        projectPath: normalizeProjectPath(app.project.path),
         projectName: String(app.project.name || "")
       });
     } catch (err) {
@@ -274,7 +279,7 @@ var BinPackagerHost = (function () {
       var project = app.project;
       var projectPath = "";
       try {
-        projectPath = normalizeFsPath(project.path);
+        projectPath = normalizeProjectPath(project.path);
       } catch (ePath) {}
 
       var isSaved = Boolean(projectPath && projectPath.toLowerCase().indexOf(".prproj") !== -1);
@@ -411,7 +416,7 @@ var BinPackagerHost = (function () {
             if (!isSeq) {
               try {
                 if (child.getMediaPath) {
-                  mediaPath = normalizeFsPath(child.getMediaPath());
+                  mediaPath = normalizeMediaPath(child.getMediaPath());
                 }
               } catch (eMP) {}
             }
@@ -427,7 +432,7 @@ var BinPackagerHost = (function () {
               if (hasProxy) {
                 try {
                   if (child.getProxyPath) {
-                    proxyPath = normalizeFsPath(child.getProxyPath());
+                    proxyPath = normalizeMediaPath(child.getProxyPath());
                   }
                 } catch (ePP) {}
               }
@@ -490,7 +495,7 @@ var BinPackagerHost = (function () {
       if (!app || !app.project) {
         return errResult("Açık bir proje yok.");
       }
-      var origPath = normalizeFsPath(app.project.path);
+      var origPath = normalizeProjectPath(app.project.path);
       if (!origPath) {
         return errResult("Önce orijinal projeyi kaydedin.");
       }

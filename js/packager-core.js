@@ -576,7 +576,10 @@ function buildPackagePlan(scanData, userOptions) {
     }
 
     var srcStat = safeStat(item.mediaPath);
-    if (!srcStat || item.isOffline) {
+    if (!srcStat) {
+      // Only treat as missing/offline when the file truly does not exist on disk.
+      // Premiere's item.isOffline() can return true for unrendered .aep/.aegraphic items
+      // even when the actual file exists on disk and should still be packaged.
       offlineItems.push({
         name: item.name,
         binPath: item.binPath || [],
