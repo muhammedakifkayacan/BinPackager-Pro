@@ -16,6 +16,7 @@ if (!_nodeReq) {
 var fs = _nodeReq("fs");
 var path = _nodeReq("path");
 var zlib = _nodeReq("zlib");
+var StringDecoder = _nodeReq("string_decoder").StringDecoder;
 
 var VIDEO_EXTS = {
   ".mp4": true, ".mov": true, ".mxf": true, ".avi": true, ".mkv": true,
@@ -134,6 +135,13 @@ function readPrprojXmlString(prprojPath) {
   if (!prprojPath || !fs.existsSync(prprojPath)) {
     return null;
   }
+  // Skip synchronous full-string preview inspection on giant .prproj files (>20MB gzipped ≈ >300MB XML)
+  // to keep preview instant and avoid V8's 512MB string limit. Streaming rewritePrprojFile handles any size.
+  try {
+    if (fs.statSync(prprojPath).size > 20 * 1024 * 1024) {
+      return null;
+    }
+  } catch (eSt) {}
   var raw = fs.readFileSync(prprojPath);
   if (isGzipBuffer(raw)) {
     return zlib.gunzipSync(raw).toString("utf8");
@@ -876,115 +884,278 @@ function buildPreviewTree(packageFolderName, prprojFileName, transfers, emptyBin
   return finalizeNode(root);
 }
 
-/**
- * Surgically rewrites <Media> paths (<FilePath>, <ActualMediaFilePath>, <RelativePath>),
- * <project.settings.lastknowngoodprojectpath>, and <ScratchDiskSettings> in a .prproj file,
- * saving a valid gzip-compressed .prproj at destPrprojPath without touching binary hashes or entities.
- */
-function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySourceKey, options) {
-  var xml = readPrprojXmlString(sourcePrprojPath);
-  if (!xml) {
-    throw new Error("Kaynak .prproj dosyası okunamadı: " + sourcePrprojPath);
+function isGzipFile(filePath) {
+  var head = Buffer.alloc(2);
+  var fd = fs.openSync(filePath, "r");
+  try {
+    return fs.readSync(fd, head, 0, 2, 0) === 2 && head[0] === 0x1f && head[1] === 0x8b;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function patchMediaBlock(fullBlock, prprojDir, primaryTransferBySourceKey) {
+  var m = /^<Media\b([^>]*)>([\s\S]*?)<\/Media>$/.exec(fullBlock);
+  if (!m) return { block: fullBlock, rewritten: false };
+  var attrs = m[1];
+  var body = m[2];
+
+  var fpMatch = /<FilePath>([\s\S]*?)<\/FilePath>/.exec(body);
+  var afpMatch = /<ActualMediaFilePath>([\s\S]*?)<\/ActualMediaFilePath>/.exec(body);
+
+  var matchedRec = null;
+  if (fpMatch) {
+    var decodedFp = decodeXmlEntities(fpMatch[1].trim());
+    if (looksLikeRealFilePath(decodedFp)) {
+      matchedRec = primaryTransferBySourceKey[normalizePathKey(decodedFp)] || null;
+    }
+  }
+  if (!matchedRec && afpMatch) {
+    var decodedAfp = decodeXmlEntities(afpMatch[1].trim());
+    if (looksLikeRealFilePath(decodedAfp)) {
+      matchedRec = primaryTransferBySourceKey[normalizePathKey(decodedAfp)] || null;
+    }
   }
 
-  var prprojDir = path.dirname(destPrprojPath);
-  var rewrittenMediaBlocks = 0;
+  if (!matchedRec) {
+    return { block: fullBlock, rewritten: false };
+  }
 
-  var updatedXml = xml.replace(/<Media\b([^>]*)>([\s\S]*?)<\/Media>/g, function (fullBlock, attrs, body) {
-    var fpMatch = /<FilePath>([\s\S]*?)<\/FilePath>/.exec(body);
-    var afpMatch = /<ActualMediaFilePath>([\s\S]*?)<\/ActualMediaFilePath>/.exec(body);
+  var newAbsPath = matchedRec.destPath;
+  var relFromPrproj = path.relative(prprojDir, newAbsPath).split(path.sep).join("/");
+  if (relFromPrproj.indexOf("./") !== 0 && relFromPrproj.indexOf("../") !== 0) {
+    relFromPrproj = "./" + relFromPrproj;
+  }
+  if (process.platform === "win32") {
+    relFromPrproj = relFromPrproj.replace(/\//g, "\\");
+  }
 
-    var matchedRec = null;
-    if (fpMatch) {
-      var decodedFp = decodeXmlEntities(fpMatch[1].trim());
-      if (looksLikeRealFilePath(decodedFp)) {
-        matchedRec = primaryTransferBySourceKey[normalizePathKey(decodedFp)] || null;
-      }
-    }
-    if (!matchedRec && afpMatch) {
-      var decodedAfp = decodeXmlEntities(afpMatch[1].trim());
-      if (looksLikeRealFilePath(decodedAfp)) {
-        matchedRec = primaryTransferBySourceKey[normalizePathKey(decodedAfp)] || null;
-      }
-    }
+  var escapedAbs = encodeXmlEntities(newAbsPath);
+  var escapedRel = encodeXmlEntities(relFromPrproj);
 
-    if (!matchedRec) {
-      return fullBlock;
-    }
-
-    rewrittenMediaBlocks++;
-    var newAbsPath = matchedRec.destPath;
-    var relFromPrproj = path.relative(prprojDir, newAbsPath).split(path.sep).join("/");
-    if (relFromPrproj.indexOf("./") !== 0 && relFromPrproj.indexOf("../") !== 0) {
-      relFromPrproj = "./" + relFromPrproj;
-    }
-    if (process.platform === "win32") {
-      relFromPrproj = relFromPrproj.replace(/\//g, "\\");
-    }
-
-    var escapedAbs = encodeXmlEntities(newAbsPath);
-    var escapedRel = encodeXmlEntities(relFromPrproj);
-
-    var newBody = body;
-    if (/<FilePath>[\s\S]*?<\/FilePath>/.test(newBody)) {
-      newBody = newBody.replace(/<FilePath>[\s\S]*?<\/FilePath>/, "<FilePath>" + escapedAbs + "</FilePath>");
-    }
-    if (/<ActualMediaFilePath>[\s\S]*?<\/ActualMediaFilePath>/.test(newBody)) {
-      newBody = newBody.replace(
-        /<ActualMediaFilePath>[\s\S]*?<\/ActualMediaFilePath>/,
-        "<ActualMediaFilePath>" + escapedAbs + "</ActualMediaFilePath>"
-      );
-    }
-    if (/<RelativePath>[\s\S]*?<\/RelativePath>/.test(newBody)) {
-      newBody = newBody.replace(
-        /<RelativePath>[\s\S]*?<\/RelativePath>/,
-        "<RelativePath>" + escapedRel + "</RelativePath>"
-      );
-    } else if (/<FilePath>[\s\S]*?<\/FilePath>/.test(newBody)) {
-      newBody = newBody.replace(
-        /(<FilePath>[\s\S]*?<\/FilePath>)/,
-        "$1\n\t\t<RelativePath>" + escapedRel + "</RelativePath>"
-      );
-    }
-
-    return "<Media" + attrs + ">" + newBody + "</Media>";
-  });
-
-  // Update lastknowngoodprojectpath
-  var escapedDestPrproj = encodeXmlEntities(destPrprojPath);
-  updatedXml = updatedXml.replace(
-    /<project\.settings\.lastknowngoodprojectpath>[\s\S]*?<\/project\.settings\.lastknowngoodprojectpath>/g,
-    "<project.settings.lastknowngoodprojectpath>" + escapedDestPrproj + "</project.settings.lastknowngoodprojectpath>"
-  );
-
-  // Normalize ScratchDiskSettings to SameAsProject so previews, autosaves & MOGRTs stay portable
-  if (!options || options.normalizeScratchDisks !== false) {
-    updatedXml = updatedXml.replace(
-      /<ScratchDiskSettings\b([^>]*)>([\s\S]*?)<\/ScratchDiskSettings>/g,
-      function (_, sAttrs, sBody) {
-        var patched = sBody.replace(
-          /<([A-Za-z]+Location0)>[\s\S]*?<\/\1>/g,
-          "<$1>SameAsProject</$1>"
-        );
-        return "<ScratchDiskSettings" + sAttrs + ">" + patched + "</ScratchDiskSettings>";
-      }
+  var newBody = body;
+  if (/<FilePath>[\s\S]*?<\/FilePath>/.test(newBody)) {
+    newBody = newBody.replace(/<FilePath>[\s\S]*?<\/FilePath>/, "<FilePath>" + escapedAbs + "</FilePath>");
+  }
+  if (/<ActualMediaFilePath>[\s\S]*?<\/ActualMediaFilePath>/.test(newBody)) {
+    newBody = newBody.replace(
+      /<ActualMediaFilePath>[\s\S]*?<\/ActualMediaFilePath>/,
+      "<ActualMediaFilePath>" + escapedAbs + "</ActualMediaFilePath>"
+    );
+  }
+  if (/<RelativePath>[\s\S]*?<\/RelativePath>/.test(newBody)) {
+    newBody = newBody.replace(
+      /<RelativePath>[\s\S]*?<\/RelativePath>/,
+      "<RelativePath>" + escapedRel + "</RelativePath>"
+    );
+  } else if (/<FilePath>[\s\S]*?<\/FilePath>/.test(newBody)) {
+    newBody = newBody.replace(
+      /(<FilePath>[\s\S]*?<\/FilePath>)/,
+      "$1\n\t\t<RelativePath>" + escapedRel + "</RelativePath>"
     );
   }
 
-  var compressed = zlib.gzipSync(Buffer.from(updatedXml, "utf8"));
-  fs.mkdirSync(path.dirname(destPrprojPath), { recursive: true });
-  fs.writeFileSync(destPrprojPath, compressed);
+  return { block: "<Media" + attrs + ">" + newBody + "</Media>", rewritten: true };
+}
 
-  // Verify round-trip decompression immediately
-  var verifyXml = zlib.gunzipSync(fs.readFileSync(destPrprojPath)).toString("utf8");
-  if (verifyXml.indexOf("<PremiereData") === -1) {
-    throw new Error("Yazılan .prproj doğrulama kontrolünden geçemedi.");
-  }
+function patchScratchDiskBlock(fullBlock, options) {
+  if (options && options.normalizeScratchDisks === false) return fullBlock;
+  var m = /^<ScratchDiskSettings\b([^>]*)>([\s\S]*?)<\/ScratchDiskSettings>$/.exec(fullBlock);
+  if (!m) return fullBlock;
+  var patched = m[2].replace(/<([A-Za-z]+Location0)>[\s\S]*?<\/\1>/g, "<$1>SameAsProject</$1>");
+  return "<ScratchDiskSettings" + m[1] + ">" + patched + "</ScratchDiskSettings>";
+}
 
-  return {
-    rewrittenMediaBlocks: rewrittenMediaBlocks,
-    prprojBytes: compressed.length
-  };
+function verifyPrprojHeaderStream(prprojPath) {
+  return new Promise(function (resolve, reject) {
+    var settled = false;
+    var headerSample = "";
+    var fileStream = fs.createReadStream(prprojPath, { highWaterMark: 32 * 1024 });
+    var gunzip = zlib.createGunzip();
+    var decoder = new StringDecoder("utf8");
+
+    function done(err) {
+      if (settled) return;
+      settled = true;
+      try { fileStream.destroy(); } catch (e1) {}
+      try { gunzip.destroy(); } catch (e2) {}
+      if (err) reject(err);
+      else resolve(true);
+    }
+
+    gunzip.on("data", function (chunk) {
+      headerSample += decoder.write(chunk);
+      if (headerSample.indexOf("<PremiereData") !== -1) {
+        return done(null);
+      }
+      if (headerSample.length > 65536) {
+        return done(new Error("Yazılan .prproj doğrulama kontrolünden geçemedi (<PremiereData bulunamadı)."));
+      }
+    });
+
+    fileStream.on("error", done);
+    gunzip.on("error", done);
+    gunzip.on("end", function () {
+      if (headerSample.indexOf("<PremiereData") !== -1) done(null);
+      else done(new Error("Yazılan .prproj doğrulama kontrolünden geçemedi."));
+    });
+
+    fileStream.pipe(gunzip);
+  });
+}
+
+/**
+ * Streaming surgical .prproj XML rewriter — handles arbitrarily huge projects (500 MB – 5+ GB XML)
+ * without ever hitting V8's 512 MB single-string limit, using constant low memory.
+ */
+function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySourceKey, options) {
+  return new Promise(function (resolve, reject) {
+    if (!sourcePrprojPath || !fs.existsSync(sourcePrprojPath)) {
+      return reject(new Error("Kaynak .prproj dosyası okunamadı: " + sourcePrprojPath));
+    }
+
+    fs.mkdirSync(path.dirname(destPrprojPath), { recursive: true });
+
+    var prprojDir = path.dirname(destPrprojPath);
+    var escapedDestPrproj = encodeXmlEntities(destPrprojPath);
+    var rewrittenMediaBlocks = 0;
+
+    var gzippedInput = isGzipFile(sourcePrprojPath);
+    var rawRead = fs.createReadStream(sourcePrprojPath, { highWaterMark: 256 * 1024 });
+    var inputStream = gzippedInput ? rawRead.pipe(zlib.createGunzip()) : rawRead;
+    var gzipOut = zlib.createGzip({ level: 6 });
+    var writeStream = fs.createWriteStream(destPrprojPath);
+    gzipOut.pipe(writeStream);
+
+    var decoder = new StringDecoder("utf8");
+    var pending = "";
+    var activeTag = null; // null | "Media" | "ScratchDiskSettings" | "project.settings.lastknowngoodprojectpath"
+    var settled = false;
+    var TAIL_KEEP = 64;
+
+    var OPEN_TAG_RE = /<(Media(?=[\s>])|ScratchDiskSettings(?=[\s>])|project\.settings\.lastknowngoodprojectpath>)/;
+
+    function fail(err) {
+      if (settled) return;
+      settled = true;
+      try { rawRead.destroy(); } catch (e1) {}
+      try { if (inputStream !== rawRead) inputStream.destroy(); } catch (e2) {}
+      try { gzipOut.destroy(); } catch (e3) {}
+      try { writeStream.destroy(); } catch (e4) {}
+      reject(err);
+    }
+
+    function emitOut(text) {
+      if (!text) return true;
+      return gzipOut.write(text, "utf8");
+    }
+
+    function drainPending(isFinal) {
+      var canContinue = true;
+      while (pending.length > 0) {
+        if (activeTag === null) {
+          var match = OPEN_TAG_RE.exec(pending);
+          if (!match) {
+            if (isFinal) {
+              canContinue = emitOut(pending);
+              pending = "";
+            } else if (pending.length > TAIL_KEEP) {
+              var safeLen = pending.length - TAIL_KEEP;
+              canContinue = emitOut(pending.slice(0, safeLen));
+              pending = pending.slice(safeLen);
+            }
+            break;
+          }
+
+          var startIdx = match.index;
+          if (startIdx > 0) {
+            canContinue = emitOut(pending.slice(0, startIdx));
+            pending = pending.slice(startIdx);
+          }
+
+          var rawTag = match[1];
+          activeTag = rawTag.charAt(rawTag.length - 1) === ">" ? rawTag.slice(0, -1) : rawTag;
+        }
+
+        // Inside activeTag — wait for closing tag
+        var closeToken = "</" + activeTag + ">";
+        var closeIdx = pending.indexOf(closeToken);
+        if (closeIdx === -1) {
+          if (isFinal) {
+            canContinue = emitOut(pending);
+            pending = "";
+            activeTag = null;
+          }
+          break;
+        }
+
+        var endPos = closeIdx + closeToken.length;
+        var fullBlock = pending.slice(0, endPos);
+        pending = pending.slice(endPos);
+
+        var outBlock = fullBlock;
+        if (activeTag === "Media") {
+          var res = patchMediaBlock(fullBlock, prprojDir, primaryTransferBySourceKey);
+          outBlock = res.block;
+          if (res.rewritten) rewrittenMediaBlocks++;
+        } else if (activeTag === "ScratchDiskSettings") {
+          outBlock = patchScratchDiskBlock(fullBlock, options);
+        } else if (activeTag === "project.settings.lastknowngoodprojectpath") {
+          outBlock = "<project.settings.lastknowngoodprojectpath>" + escapedDestPrproj + "</project.settings.lastknowngoodprojectpath>";
+        }
+
+        activeTag = null;
+        canContinue = emitOut(outBlock);
+      }
+      return canContinue;
+    }
+
+    inputStream.on("data", function (chunk) {
+      try {
+        pending += decoder.write(chunk);
+        var ok = drainPending(false);
+        if (!ok) {
+          inputStream.pause();
+          gzipOut.once("drain", function () {
+            if (!settled) inputStream.resume();
+          });
+        }
+      } catch (eChunk) {
+        fail(eChunk);
+      }
+    });
+
+    inputStream.on("end", function () {
+      try {
+        pending += decoder.end();
+        drainPending(true);
+        gzipOut.end();
+      } catch (eEnd) {
+        fail(eEnd);
+      }
+    });
+
+    rawRead.on("error", fail);
+    if (inputStream !== rawRead) inputStream.on("error", fail);
+    gzipOut.on("error", fail);
+    writeStream.on("error", fail);
+
+    writeStream.on("finish", function () {
+      if (settled) return;
+      verifyPrprojHeaderStream(destPrprojPath)
+        .then(function () {
+          if (settled) return;
+          settled = true;
+          var finalSize = 0;
+          try { finalSize = fs.statSync(destPrprojPath).size; } catch (eSt) {}
+          resolve({
+            rewrittenMediaBlocks: rewrittenMediaBlocks,
+            prprojBytes: finalSize
+          });
+        })
+        .catch(fail);
+    });
+  });
 }
 
 /**
@@ -1194,6 +1365,15 @@ async function executePackagePlan(plan, hooks) {
       percent: totalBytes > 0 ? Math.min(96, Math.round((copiedBytes / totalBytes) * 95)) : Math.round(((i) / Math.max(1, totalFiles)) * 95)
     });
 
+    // Resume optimization: skip files already copied with exact matching byte size
+    if (plan.options.skipExistingSameSize) {
+      var existingDst = safeStat(item.destPath);
+      if (existingDst && existingDst.size === item.sizeBytes) {
+        copiedBytes += item.sizeBytes;
+        continue;
+      }
+    }
+
     await copyFileVerifiedAsync(
       item.sourcePath,
       item.destPath,
@@ -1224,7 +1404,7 @@ async function executePackagePlan(plan, hooks) {
     percent: 97
   });
 
-  var rewriteStats = rewritePrprojFile(
+  var rewriteStats = await rewritePrprojFile(
     sourcePrprojOverride,
     plan.packagedPrprojPath,
     plan.primaryTransferBySourceKey,

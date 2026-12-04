@@ -519,13 +519,18 @@
       state.currentPlan = plan;
       renderCurrentTreeOnly();
 
-      // Check if package directory already exists and is non-empty
+      // Check if package directory already exists and is non-empty — offer smart resume!
       if (fs && fs.existsSync(plan.packageRootDir) && fs.readdirSync(plan.packageRootDir).length > 0) {
-        throw new Error(
-          'Hedef klasör zaten mevcut ve dolu:\n' +
+        var resumeOk = confirm(
+          "Hedef paket klasörü zaten mevcut ve içinde dosyalar var:\n" +
           plan.packageRootDir +
-          '\n\nLütfen farklı bir "Paket Klasör Adı" girin veya boş bir klasör seçin.'
+          "\n\nAynı boyuttaki mevcut dosyaları atlayıp kaldığı yerden devam etmek ve .prproj dosyasını oluşturmak ister misiniz?"
         );
+        if (!resumeOk) {
+          throw new Error('İşlem iptal edildi. Farklı bir "Paket Klasör Adı" seçebilirsiniz.');
+        }
+        plan.options.allowNonEmptyDestination = true;
+        plan.options.skipExistingSameSize = true;
       }
 
       // 3. Optional: If user requested trimming unused items from the packaged .prproj copy
