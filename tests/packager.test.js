@@ -44,6 +44,8 @@ async function runTests() {
     const prprojXml = `<?xml version="1.0" encoding="UTF-8" ?>
 <PremiereData Version="3">
 \t<Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="42">
+\t\t<ScratchDiskSettings ObjectRef="9"/>
+\t\t<Media ObjectURef="uid-card1"/>
 \t\t<Node Version="1"><Properties Version="1">
 \t\t\t<project.settings.lastknowngoodprojectpath>${escapeXml(srcPrprojPath)}</project.settings.lastknowngoodprojectpath>
 \t\t\t<Project.Metadata.Schema>&lt;?xml version="1.0" encoding="UTF-8" ?&gt;&#10;&lt;xmp/&gt;</Project.Metadata.Schema>

@@ -15,6 +15,7 @@ if (!_nodeReq) {
 
 var fs = _nodeReq("fs");
 var path = _nodeReq("path");
+var stream = _nodeReq("stream");
 var zlib = _nodeReq("zlib");
 var StringDecoder = _nodeReq("string_decoder").StringDecoder;
 
@@ -1006,9 +1007,9 @@ function verifyPrprojHeaderStream(prprojPath) {
 
 /**
  * Streaming surgical .prproj XML rewriter — handles arbitrarily huge projects (500 MB – 5+ GB XML)
- * without ever hitting V8's 512 MB single-string limit, using constant low memory.
+ * via Node.js Transform pipeline with native backpressure and self-closing tag safety.
  */
-function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySourceKey, options) {
+function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySourceKey, options, onBytesRead) {
   return new Promise(function (resolve, reject) {
     if (!sourcePrprojPath || !fs.existsSync(sourcePrprojPath)) {
       return reject(new Error("Kaynak .prproj dosyası okunamadı: " + sourcePrprojPath));
@@ -1021,47 +1022,37 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
     var rewrittenMediaBlocks = 0;
 
     var gzippedInput = isGzipFile(sourcePrprojPath);
+    var totalCompressedBytes = 0;
+    try { totalCompressedBytes = fs.statSync(sourcePrprojPath).size; } catch (eSz) {}
+    var readBytes = 0;
+
     var rawRead = fs.createReadStream(sourcePrprojPath, { highWaterMark: 256 * 1024 });
-    var inputStream = gzippedInput ? rawRead.pipe(zlib.createGunzip()) : rawRead;
-    var gzipOut = zlib.createGzip({ level: 6 });
+    rawRead.on("data", function (c) {
+      readBytes += c.length;
+      if (onBytesRead) onBytesRead(readBytes, totalCompressedBytes);
+    });
+
+    var gunzip = gzippedInput ? zlib.createGunzip() : null;
+    var gzipOut = zlib.createGzip({ level: 4 });
     var writeStream = fs.createWriteStream(destPrprojPath);
-    gzipOut.pipe(writeStream);
 
     var decoder = new StringDecoder("utf8");
     var pending = "";
-    var activeTag = null; // null | "Media" | "ScratchDiskSettings" | "project.settings.lastknowngoodprojectpath"
-    var settled = false;
+    var activeTag = null;
     var TAIL_KEEP = 64;
+    var OPEN_TAG_RE = /<(Media(?=[\s>\/])|ScratchDiskSettings(?=[\s>\/])|project\.settings\.lastknowngoodprojectpath>)/;
 
-    var OPEN_TAG_RE = /<(Media(?=[\s>])|ScratchDiskSettings(?=[\s>])|project\.settings\.lastknowngoodprojectpath>)/;
-
-    function fail(err) {
-      if (settled) return;
-      settled = true;
-      try { rawRead.destroy(); } catch (e1) {}
-      try { if (inputStream !== rawRead) inputStream.destroy(); } catch (e2) {}
-      try { gzipOut.destroy(); } catch (e3) {}
-      try { writeStream.destroy(); } catch (e4) {}
-      reject(err);
-    }
-
-    function emitOut(text) {
-      if (!text) return true;
-      return gzipOut.write(text, "utf8");
-    }
-
-    function drainPending(isFinal) {
-      var canContinue = true;
+    function processPending(transformStream, isFinal) {
       while (pending.length > 0) {
         if (activeTag === null) {
           var match = OPEN_TAG_RE.exec(pending);
           if (!match) {
             if (isFinal) {
-              canContinue = emitOut(pending);
+              transformStream.push(pending, "utf8");
               pending = "";
             } else if (pending.length > TAIL_KEEP) {
               var safeLen = pending.length - TAIL_KEEP;
-              canContinue = emitOut(pending.slice(0, safeLen));
+              transformStream.push(pending.slice(0, safeLen), "utf8");
               pending = pending.slice(safeLen);
             }
             break;
@@ -1069,20 +1060,37 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
 
           var startIdx = match.index;
           if (startIdx > 0) {
-            canContinue = emitOut(pending.slice(0, startIdx));
+            transformStream.push(pending.slice(0, startIdx), "utf8");
             pending = pending.slice(startIdx);
+          }
+
+          // Wait until we have the full opening tag's closing '>' to detect self-closing tags (<Media ObjectURef="..."/>)
+          var openEndIdx = pending.indexOf(">");
+          if (openEndIdx === -1) {
+            if (isFinal) {
+              transformStream.push(pending, "utf8");
+              pending = "";
+            }
+            break;
+          }
+
+          // Self-closing tag! Emit immediately and do NOT wait for a closing </Tag>
+          if (pending.charAt(openEndIdx - 1) === "/") {
+            transformStream.push(pending.slice(0, openEndIdx + 1), "utf8");
+            pending = pending.slice(openEndIdx + 1);
+            continue;
           }
 
           var rawTag = match[1];
           activeTag = rawTag.charAt(rawTag.length - 1) === ">" ? rawTag.slice(0, -1) : rawTag;
         }
 
-        // Inside activeTag — wait for closing tag
+        // Inside non-self-closing activeTag — wait for closing tag
         var closeToken = "</" + activeTag + ">";
         var closeIdx = pending.indexOf(closeToken);
         if (closeIdx === -1) {
           if (isFinal) {
-            canContinue = emitOut(pending);
+            transformStream.push(pending, "utf8");
             pending = "";
             activeTag = null;
           }
@@ -1105,38 +1113,46 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
         }
 
         activeTag = null;
-        canContinue = emitOut(outBlock);
+        transformStream.push(outBlock, "utf8");
       }
-      return canContinue;
     }
 
-    inputStream.on("data", function (chunk) {
-      try {
-        pending += decoder.write(chunk);
-        var ok = drainPending(false);
-        if (!ok) {
-          inputStream.pause();
-          gzipOut.once("drain", function () {
-            if (!settled) inputStream.resume();
-          });
+    var xmlTransform = new stream.Transform({
+      transform: function (chunk, _enc, callback) {
+        try {
+          pending += decoder.write(chunk);
+          processPending(this, false);
+          callback();
+        } catch (err) {
+          callback(err);
         }
-      } catch (eChunk) {
-        fail(eChunk);
+      },
+      flush: function (callback) {
+        try {
+          pending += decoder.end();
+          processPending(this, true);
+          callback();
+        } catch (err) {
+          callback(err);
+        }
       }
     });
 
-    inputStream.on("end", function () {
-      try {
-        pending += decoder.end();
-        drainPending(true);
-        gzipOut.end();
-      } catch (eEnd) {
-        fail(eEnd);
-      }
-    });
+    var settled = false;
+    function fail(err) {
+      if (settled) return;
+      settled = true;
+      try { rawRead.destroy(); } catch (e1) {}
+      try { if (gunzip) gunzip.destroy(); } catch (e2) {}
+      try { xmlTransform.destroy(); } catch (e3) {}
+      try { gzipOut.destroy(); } catch (e4) {}
+      try { writeStream.destroy(); } catch (e5) {}
+      reject(err);
+    }
 
     rawRead.on("error", fail);
-    if (inputStream !== rawRead) inputStream.on("error", fail);
+    if (gunzip) gunzip.on("error", fail);
+    xmlTransform.on("error", fail);
     gzipOut.on("error", fail);
     writeStream.on("error", fail);
 
@@ -1155,6 +1171,12 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
         })
         .catch(fail);
     });
+
+    if (gunzip) {
+      rawRead.pipe(gunzip).pipe(xmlTransform).pipe(gzipOut).pipe(writeStream);
+    } else {
+      rawRead.pipe(xmlTransform).pipe(gzipOut).pipe(writeStream);
+    }
   });
 }
 
@@ -1408,7 +1430,19 @@ async function executePackagePlan(plan, hooks) {
     sourcePrprojOverride,
     plan.packagedPrprojPath,
     plan.primaryTransferBySourceKey,
-    plan.options
+    plan.options,
+    function (readBytes, totalCompBytes) {
+      var subPct = totalCompBytes > 0 ? Math.min(99, 97 + Math.floor((readBytes / totalCompBytes) * 2.5)) : 98;
+      onProgress({
+        phase: "rewriting_prproj",
+        fileIndex: totalFiles,
+        totalFiles: totalFiles,
+        currentFile: plan.prprojFileName + " (" + formatBytesHuman(readBytes) + " / " + formatBytesHuman(totalCompBytes) + ")",
+        copiedBytes: copiedBytes,
+        totalBytes: totalBytes,
+        percent: subPct
+      });
+    }
   );
 
   var durationMs = Date.now() - startedAt;
