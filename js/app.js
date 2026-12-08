@@ -92,6 +92,7 @@
     chkSidecars: document.getElementById("chkSidecars"),
     chkMogrtMedia: document.getElementById("chkMogrtMedia"),
     chkCollectAep: document.getElementById("chkCollectAep"),
+    chkCollectFonts: document.getElementById("chkCollectFonts"),
     chkProxies: document.getElementById("chkProxies"),
     chkDuplicateBins: document.getElementById("chkDuplicateBins"),
     chkScratchDisks: document.getElementById("chkScratchDisks"),
@@ -172,6 +173,7 @@
       includeSidecars: el.chkSidecars.checked,
       includeMogrtMedia: el.chkMogrtMedia.checked,
       collectAfterEffectsProjects: el.chkCollectAep.checked,
+      collectFonts: el.chkCollectFonts.checked,
       createEmptyBins: el.chkCreateEmptyBins.checked,
       duplicateAcrossBins: el.chkDuplicateBins.checked,
       normalizeScratchDisks: el.chkScratchDisks.checked,
@@ -566,6 +568,9 @@
           } else if (p.phase === "collecting_aep") {
             el.progressLabel.textContent = "After Effects (.aep) bağlı medyaları toplanıyor…";
             el.progressSub.textContent = p.currentFile || "";
+          } else if (p.phase === "collecting_fonts") {
+            el.progressLabel.textContent = "Projede kullanılan fontlar (_Fonts/) toplanıyor…";
+            el.progressSub.textContent = p.currentFile || "";
           } else if (p.phase === "completed") {
             el.progressLabel.textContent = "Tamamlandı!";
             el.progressSub.textContent = "";
@@ -592,10 +597,18 @@
           aeNoteHtml += "<br/>⚠️ AE Notu: " + escapeHtml(summary.aeSummary.warning);
         }
       }
+      var fontNoteHtml = "";
+      if (summary.fontSummary && summary.fontSummary.detectedCount > 0) {
+        fontNoteHtml =
+          "<br/>🔤 <strong>" + summary.fontSummary.copiedCount + " font dosyası</strong> <code>_Fonts/</code> klasörüne eklendi" +
+          (summary.fontSummary.unmatchedFonts && summary.fontSummary.unmatchedFonts.length > 0
+            ? (" (" + summary.fontSummary.unmatchedFonts.length + " Adobe Fonts / bulut font listelendi)")
+            : "") + ".";
+      }
       el.resultSummaryText.innerHTML =
         "<strong>" + summary.copiedFiles + " dosya (" + packagerCore.formatBytesHuman(summary.copiedBytes) + ")</strong> Premiere klasör yapısına göre paketlendi ve <strong>" +
         summary.rewrittenMediaBlocks + " medya bağı</strong> <code>.prproj</code> içinde güncellendi." +
-        aeNoteHtml + "<br/>Konum: <code>" +
+        aeNoteHtml + fontNoteHtml + "<br/>Konum: <code>" +
         escapeHtml(summary.packageRootDir) + "</code>";
       el.resultCard.classList.remove("hidden");
     } catch (err) {
@@ -642,6 +655,7 @@
         includeSidecars: el.chkSidecars.checked,
         includeMogrtMedia: el.chkMogrtMedia.checked,
         collectAfterEffectsProjects: el.chkCollectAep.checked,
+        collectFonts: el.chkCollectFonts.checked,
         duplicateAcrossBins: el.chkDuplicateBins.checked,
         normalizeScratchDisks: el.chkScratchDisks.checked
       }));
@@ -666,6 +680,7 @@
       if (typeof p.includeSidecars === "boolean") el.chkSidecars.checked = p.includeSidecars;
       if (typeof p.includeMogrtMedia === "boolean") el.chkMogrtMedia.checked = p.includeMogrtMedia;
       if (typeof p.collectAfterEffectsProjects === "boolean") el.chkCollectAep.checked = p.collectAfterEffectsProjects;
+      if (typeof p.collectFonts === "boolean") el.chkCollectFonts.checked = p.collectFonts;
       if (typeof p.duplicateAcrossBins === "boolean") el.chkDuplicateBins.checked = p.duplicateAcrossBins;
       if (typeof p.normalizeScratchDisks === "boolean") el.chkScratchDisks.checked = p.normalizeScratchDisks;
     } catch (e) {}
@@ -732,7 +747,7 @@
 
     var checkboxes = [
       el.chkUseMediaSubfolder, el.chkCreateEmptyBins, el.chkTrimUnused,
-      el.chkImageSequences, el.chkSidecars, el.chkMogrtMedia, el.chkCollectAep,
+      el.chkImageSequences, el.chkSidecars, el.chkMogrtMedia, el.chkCollectAep, el.chkCollectFonts,
       el.chkProxies, el.chkDuplicateBins, el.chkScratchDisks
     ];
     for (var c = 0; c < checkboxes.length; c++) {

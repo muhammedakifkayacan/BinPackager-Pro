@@ -46,11 +46,13 @@ async function runTests() {
 
     const srcPrprojPath = path.join(srcRoot, "Reklam Filmi.prproj");
     const escapeXml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const fontPayloadB64 = Buffer.from('{"fontEditValue":"ArialRoundedMTBold"}', "utf8").toString("base64");
     const prprojXml = `<?xml version="1.0" encoding="UTF-8" ?>
 <PremiereData Version="3">
 \t<Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="42">
 \t\t<ScratchDiskSettings ObjectRef="9"/>
 \t\t<Media ObjectURef="uid-card1"/>
+\t\t<StartKeyframeValue Encoding="base64" BinaryHash="1234">${fontPayloadB64}</StartKeyframeValue>
 \t\t<Node Version="1"><Properties Version="1">
 \t\t\t<project.settings.lastknowngoodprojectpath>${escapeXml(srcPrprojPath)}</project.settings.lastknowngoodprojectpath>
 \t\t\t<Project.Metadata.Schema>&lt;?xml version="1.0" encoding="UTF-8" ?&gt;&#10;&lt;xmp/&gt;</Project.Metadata.Schema>
@@ -192,6 +194,8 @@ async function runTests() {
     assert(fs.existsSync(path.join(pkgRoot, "04_VFX/VFX/intro_0003.exr")));
     assert(fs.existsSync(path.join(pkgRoot, "_Motion_Graphics_Media/Apple Lower Third/bg_plate.png")));
     assert(fs.existsSync(path.join(pkgRoot, "05_Boş_Klasör")));
+    assert(fs.existsSync(path.join(pkgRoot, "_Fonts/Kullanilan_Fontlar.txt")));
+    assert(summary.fontSummary.detectedCount >= 1);
     assert(fs.existsSync(summary.reportPath));
 
     const outXml = zlib.gunzipSync(fs.readFileSync(summary.packagedPrprojPath)).toString("utf8");

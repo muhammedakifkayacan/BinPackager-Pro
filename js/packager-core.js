@@ -482,6 +482,7 @@ function buildPackagePlan(scanData, userOptions) {
     includeSidecars: true,
     includeMogrtMedia: true,
     collectAfterEffectsProjects: true,
+    collectFonts: true,
     createEmptyBins: false,
     duplicateAcrossBins: false,         // false = copy physical file once even if duplicated in multiple bins
     normalizeScratchDisks: true,
@@ -1012,11 +1013,245 @@ function verifyPrprojHeaderStream(prprojPath) {
   });
 }
 
+var _cachedSystemFontIndex = null;
+
+function parseSfntNameTable(buf, tableOffset) {
+  var out = { postScript: [], fullName: [] };
+  if (tableOffset + 12 > buf.length) return out;
+  var numTables = buf.readUInt16BE(tableOffset + 4);
+  var nameOff = 0;
+  for (var i = 0; i < numTables; i++) {
+    var rec = tableOffset + 12 + i * 16;
+    if (rec + 16 > buf.length) break;
+    if (buf.toString("ascii", rec, rec + 4) === "name") {
+      nameOff = buf.readUInt32BE(rec + 8);
+      break;
+    }
+  }
+  if (!nameOff || nameOff + 6 > buf.length) return out;
+  var count = buf.readUInt16BE(nameOff + 2);
+  var strOff = nameOff + buf.readUInt16BE(nameOff + 4);
+  for (var j = 0; j < count; j++) {
+    var r = nameOff + 6 + j * 12;
+    if (r + 12 > buf.length) break;
+    var platformId = buf.readUInt16BE(r);
+    var nameId = buf.readUInt16BE(r + 6);
+    var length = buf.readUInt16BE(r + 8);
+    var offset = buf.readUInt16BE(r + 10);
+    if (nameId !== 4 && nameId !== 6) continue;
+    var start = strOff + offset;
+    if (start + length > buf.length) continue;
+    var val = "";
+    if (platformId === 3 || platformId === 0) {
+      var chars = [];
+      for (var k = 0; k + 1 < length; k += 2) {
+        chars.push(String.fromCharCode(buf.readUInt16BE(start + k)));
+      }
+      val = chars.join("").trim();
+    } else if (platformId === 1) {
+      val = buf.toString("latin1", start, start + length).trim();
+    }
+    if (!val) continue;
+    if (nameId === 6) out.postScript.push(val);
+    else if (nameId === 4) out.fullName.push(val);
+  }
+  return out;
+}
+
+function readFontFileNames(filePath) {
+  var buf = fs.readFileSync(filePath);
+  if (buf.length < 16) return { postScript: [], fullName: [] };
+  var tag = buf.toString("ascii", 0, 4);
+  if (tag === "ttcf") {
+    var numFonts = Math.min(buf.readUInt32BE(8), 24);
+    var all = { postScript: [], fullName: [] };
+    for (var i = 0; i < numFonts; i++) {
+      if (12 + i * 4 + 4 > buf.length) break;
+      var off = buf.readUInt32BE(12 + i * 4);
+      var sub = parseSfntNameTable(buf, off);
+      for (var p = 0; p < sub.postScript.length; p++) all.postScript.push(sub.postScript[p]);
+      for (var f = 0; f < sub.fullName.length; f++) all.fullName.push(sub.fullName[f]);
+    }
+    return all;
+  }
+  return parseSfntNameTable(buf, 0);
+}
+
+/**
+ * Indexes locally installed TTF/OTF/TTC fonts on macOS & Windows by PostScript & Full name.
+ */
+function buildSystemFontIndex(forceRefresh) {
+  if (_cachedSystemFontIndex && !forceRefresh) return _cachedSystemFontIndex;
+
+  var dirs = [];
+  if (process.platform === "darwin") {
+    dirs = [
+      path.join(os.homedir(), "Library", "Fonts"),
+      "/Library/Fonts",
+      "/System/Library/Fonts/Supplemental",
+      "/System/Library/Fonts"
+    ];
+  } else if (process.platform === "win32") {
+    if (process.env.LOCALAPPDATA) {
+      dirs.push(path.join(process.env.LOCALAPPDATA, "Microsoft", "Windows", "Fonts"));
+    }
+    dirs.push(path.join(process.env.WINDIR || "C:\\Windows", "Fonts"));
+  }
+
+  var postScriptMap = {};
+  var lowerMap = {};
+  var IGNORE_GENERIC = { "symbol": true, "system": true, "regular": true, "bold": true, "italic": true };
+
+  function walkFonts(dirPath, depth) {
+    if (depth > 3 || !fs.existsSync(dirPath)) return;
+    var entries = [];
+    try { entries = fs.readdirSync(dirPath); } catch (e) { return; }
+    for (var i = 0; i < entries.length; i++) {
+      var full = path.join(dirPath, entries[i]);
+      var st = null;
+      try { st = fs.statSync(full); } catch (eSt) { continue; }
+      if (st.isDirectory()) {
+        walkFonts(full, depth + 1);
+      } else if (/\.(ttf|otf|ttc)$/i.test(entries[i])) {
+        try {
+          var names = readFontFileNames(full);
+          for (var p = 0; p < names.postScript.length; p++) {
+            var ps = names.postScript[p];
+            if (!ps || ps.length < 4 || IGNORE_GENERIC[ps.toLowerCase()]) continue;
+            if (!postScriptMap[ps]) postScriptMap[ps] = full;
+            if (!lowerMap[ps.toLowerCase()]) lowerMap[ps.toLowerCase()] = { postScript: ps, filePath: full };
+          }
+          for (var fn = 0; fn < names.fullName.length; fn++) {
+            var fullN = names.fullName[fn];
+            if (!fullN || fullN.length < 4 || IGNORE_GENERIC[fullN.toLowerCase()]) continue;
+            if (!lowerMap[fullN.toLowerCase()]) lowerMap[fullN.toLowerCase()] = { postScript: fullN, filePath: full };
+          }
+        } catch (eFont) {}
+      }
+    }
+  }
+
+  for (var d = 0; d < dirs.length; d++) {
+    walkFonts(dirs[d], 0);
+  }
+
+  _cachedSystemFontIndex = { postScriptMap: postScriptMap, lowerMap: lowerMap };
+  return _cachedSystemFontIndex;
+}
+
+function extractFontsFromBase64Block(fullBlock, fontIndex, foundFontsMap) {
+  if (!fontIndex || !fullBlock || fullBlock.length > 131072) return;
+  if (fullBlock.indexOf('Encoding="base64"') === -1) return;
+  var m = />([A-Za-z0-9+\/=\s]+)<\/StartKeyframeValue>$/.exec(fullBlock);
+  if (!m) return;
+  var decoded = "";
+  try {
+    decoded = Buffer.from(m[1].replace(/\s+/g, ""), "base64").toString("utf8");
+  } catch (eB64) {
+    return;
+  }
+
+  // 1. Explicit JSON font fields used by Premiere Essential Graphics / MOGRT text params
+  var jsonRe = /"(?:fontEditValue|fontName|mFontEditValue)"\s*:\s*"([^"\\]{2,80})"/g;
+  var jm;
+  while ((jm = jsonRe.exec(decoded)) !== null) {
+    if (jm[1]) foundFontsMap[jm[1]] = true;
+  }
+
+  // 2. Exact PostScript font names embedded in Premiere binary text parameter blobs
+  var tokenRe = /[A-Za-z][A-Za-z0-9_-]{3,63}/g;
+  var tm;
+  while ((tm = tokenRe.exec(decoded)) !== null) {
+    var tok = tm[0];
+    if (fontIndex.postScriptMap[tok]) {
+      foundFontsMap[tok] = true;
+    }
+  }
+}
+
+function collectUsedFontsToPackage(fontNames, packageRootDir, fontIndex) {
+  var uniqueNames = [];
+  var seenName = {};
+  for (var i = 0; i < fontNames.length; i++) {
+    var n = String(fontNames[i] || "").trim();
+    if (!n || seenName[n]) continue;
+    seenName[n] = true;
+    uniqueNames.push(n);
+  }
+
+  var summary = {
+    detectedCount: uniqueNames.length,
+    copiedCount: 0,
+    copiedBytes: 0,
+    copiedFonts: [],
+    unmatchedFonts: [],
+    fontsDir: ""
+  };
+
+  if (uniqueNames.length === 0) return summary;
+
+  var fontsDir = path.join(packageRootDir, "_Fonts");
+  fs.mkdirSync(fontsDir, { recursive: true });
+  summary.fontsDir = fontsDir;
+
+  var copiedFilesMap = {};
+  for (var u = 0; u < uniqueNames.length; u++) {
+    var fname = uniqueNames[u];
+    var matchedPath = fontIndex.postScriptMap[fname] || (fontIndex.lowerMap[fname.toLowerCase()] ? fontIndex.lowerMap[fname.toLowerCase()].filePath : "");
+    if (!matchedPath || !safeStat(matchedPath)) {
+      summary.unmatchedFonts.push(fname);
+      continue;
+    }
+
+    var fileKey = normalizePathKey(matchedPath);
+    if (!copiedFilesMap[fileKey]) {
+      var destFontPath = path.join(fontsDir, sanitizeSegment(path.basename(matchedPath), "font.ttf"));
+      try {
+        var st = fs.statSync(matchedPath);
+        if (!fs.existsSync(destFontPath) || fs.statSync(destFontPath).size !== st.size) {
+          fs.copyFileSync(matchedPath, destFontPath);
+        }
+        copiedFilesMap[fileKey] = path.basename(destFontPath);
+        summary.copiedCount++;
+        summary.copiedBytes += st.size;
+      } catch (eCp) {
+        summary.unmatchedFonts.push(fname);
+        continue;
+      }
+    }
+    summary.copiedFonts.push({ fontName: fname, fileName: copiedFilesMap[fileKey] });
+  }
+
+  // Write human-readable font manifest inside _Fonts/
+  var lines = [
+    "BinPackager Pro — Projede Kullanilan Fontlar",
+    "============================================",
+    ""
+  ];
+  if (summary.copiedFonts.length > 0) {
+    lines.push("Pakete Kopyalanan Font Dosyalari (" + summary.copiedCount + " dosya):");
+    for (var cf = 0; cf < summary.copiedFonts.length; cf++) {
+      lines.push("  - " + summary.copiedFonts[cf].fontName + " -> " + summary.copiedFonts[cf].fileName);
+    }
+    lines.push("");
+  }
+  if (summary.unmatchedFonts.length > 0) {
+    lines.push("Adobe Fonts (Creative Cloud) veya Sistemde Dosyasi Bulunamayan Fontlar:");
+    for (var uf = 0; uf < summary.unmatchedFonts.length; uf++) {
+      lines.push("  - " + summary.unmatchedFonts[uf]);
+    }
+    lines.push("");
+  }
+  fs.writeFileSync(path.join(fontsDir, "Kullanilan_Fontlar.txt"), lines.join("\n"), "utf8");
+
+  return summary;
+}
+
 /**
  * Streaming surgical .prproj XML rewriter — handles arbitrarily huge projects (500 MB – 5+ GB XML)
  * via Node.js Transform pipeline with native backpressure and self-closing tag safety.
  */
-function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySourceKey, options, onBytesRead) {
+function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySourceKey, options, onBytesRead, fontIndex) {
   return new Promise(function (resolve, reject) {
     if (!sourcePrprojPath || !fs.existsSync(sourcePrprojPath)) {
       return reject(new Error("Kaynak .prproj dosyası okunamadı: " + sourcePrprojPath));
@@ -1027,6 +1262,8 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
     var prprojDir = path.dirname(destPrprojPath);
     var escapedDestPrproj = encodeXmlEntities(destPrprojPath);
     var rewrittenMediaBlocks = 0;
+    var detectedFontsMap = {};
+    var collectFontsEnabled = Boolean(options && options.collectFonts && fontIndex);
 
     var gzippedInput = isGzipFile(sourcePrprojPath);
     var totalCompressedBytes = 0;
@@ -1047,7 +1284,9 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
     var pending = "";
     var activeTag = null;
     var TAIL_KEEP = 64;
-    var OPEN_TAG_RE = /<(Media(?=[\s>\/])|ScratchDiskSettings(?=[\s>\/])|project\.settings\.lastknowngoodprojectpath>)/;
+    var OPEN_TAG_RE = collectFontsEnabled
+      ? /<(Media(?=[\s>\/])|ScratchDiskSettings(?=[\s>\/])|StartKeyframeValue(?=[\s>\/])|project\.settings\.lastknowngoodprojectpath>)/
+      : /<(Media(?=[\s>\/])|ScratchDiskSettings(?=[\s>\/])|project\.settings\.lastknowngoodprojectpath>)/;
 
     function processPending(transformStream, isFinal) {
       while (pending.length > 0) {
@@ -1115,6 +1354,8 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
           if (res.rewritten) rewrittenMediaBlocks++;
         } else if (activeTag === "ScratchDiskSettings") {
           outBlock = patchScratchDiskBlock(fullBlock, options);
+        } else if (activeTag === "StartKeyframeValue") {
+          extractFontsFromBase64Block(fullBlock, fontIndex, detectedFontsMap);
         } else if (activeTag === "project.settings.lastknowngoodprojectpath") {
           outBlock = "<project.settings.lastknowngoodprojectpath>" + escapedDestPrproj + "</project.settings.lastknowngoodprojectpath>";
         }
@@ -1173,7 +1414,8 @@ function rewritePrprojFile(sourcePrprojPath, destPrprojPath, primaryTransferBySo
           try { finalSize = fs.statSync(destPrprojPath).size; } catch (eSt) {}
           resolve({
             rewrittenMediaBlocks: rewrittenMediaBlocks,
-            prprojBytes: finalSize
+            prprojBytes: finalSize,
+            detectedFonts: Object.keys(detectedFontsMap)
           });
         })
         .catch(fail);
@@ -1285,7 +1527,7 @@ function formatBytesHuman(bytes) {
   return (idx === 0 ? String(val) : val.toFixed(idx >= 3 ? 2 : 1)) + " " + units[idx];
 }
 
-function generateHtmlReport(plan, rewriteStats, durationMs, aeSummary) {
+function generateHtmlReport(plan, rewriteStats, durationMs, aeSummary, fontSummary) {
   function esc(s) {
     return encodeXmlEntities(String(s || ""));
   }
@@ -1333,6 +1575,18 @@ function generateHtmlReport(plan, rewriteStats, durationMs, aeSummary) {
     aeHtml += "</ul>";
   }
 
+  var fontHtml = "";
+  if (fontSummary && fontSummary.detectedCount > 0) {
+    fontHtml = "<h2>🔤 Projede Kullanılan Fontlar (<code>_Fonts/</code>)</h2><ul>";
+    for (var cf = 0; cf < fontSummary.copiedFonts.length; cf++) {
+      fontHtml += "<li>✅ <strong>" + esc(fontSummary.copiedFonts[cf].fontName) + "</strong> → <code>_Fonts/" + esc(fontSummary.copiedFonts[cf].fileName) + "</code></li>";
+    }
+    for (var uf = 0; uf < fontSummary.unmatchedFonts.length; uf++) {
+      fontHtml += "<li>☁️ <strong>" + esc(fontSummary.unmatchedFonts[uf]) + "</strong> — <span class='muted'>Adobe Fonts / Creative Cloud üzerinden senkronize edin</span></li>";
+    }
+    fontHtml += "</ul>";
+  }
+
   return [
     "<!DOCTYPE html><html lang='tr'><head><meta charset='UTF-8'>",
     "<title>Paket Raporu — " + esc(plan.packageFolderName) + "</title>",
@@ -1355,6 +1609,7 @@ function generateHtmlReport(plan, rewriteStats, durationMs, aeSummary) {
     "<div class='card'><div class='k'>Offline / Atlanan</div><div class='v'>" + plan.stats.offlineCount + "</div></div>",
     "</div>",
     aeHtml,
+    fontHtml,
     offlineHtml,
     "<h2>📂 Paket Klasör Yapısı (Premiere Bin Hiyerarşisi)</h2>",
     "<div class='tree'>" + renderTreeHtml(plan.tree, 0) + "</div>",
@@ -1640,13 +1895,15 @@ async function executePackagePlan(plan, hooks) {
     percent: 97
   });
 
+  var fontIndex = plan.options.collectFonts ? buildSystemFontIndex(false) : null;
+
   var rewriteStats = await rewritePrprojFile(
     sourcePrprojOverride,
     plan.packagedPrprojPath,
     plan.primaryTransferBySourceKey,
     plan.options,
     function (readBytes, totalCompBytes) {
-      var subPct = totalCompBytes > 0 ? Math.min(99, 97 + Math.floor((readBytes / totalCompBytes) * 2.5)) : 98;
+      var subPct = totalCompBytes > 0 ? Math.min(98, 97 + Math.floor((readBytes / totalCompBytes) * 1.5)) : 98;
       onProgress({
         phase: "rewriting_prproj",
         fileIndex: totalFiles,
@@ -1656,7 +1913,8 @@ async function executePackagePlan(plan, hooks) {
         totalBytes: totalBytes,
         percent: subPct
       });
-    }
+    },
+    fontIndex
   );
 
   // Collect After Effects (.aep) internal linked footage if enabled and .aep projects exist
@@ -1687,9 +1945,35 @@ async function executePackagePlan(plan, hooks) {
         currentFile: aepJobs.length + " After Effects (.aep) projesi toplanıyor…",
         copiedBytes: copiedBytes,
         totalBytes: totalBytes,
-        percent: 99
+        percent: 98
       });
       aeSummary = await collectAfterEffectsProjectsBatch(aepJobs, cb.extensionRootDir || "");
+    }
+  }
+
+  // Collect used fonts from both Premiere (.prproj) and After Effects (.aep) into _Fonts/
+  var fontSummary = { detectedCount: 0, copiedCount: 0, copiedBytes: 0, copiedFonts: [], unmatchedFonts: [], fontsDir: "" };
+  if (plan.options.collectFonts && fontIndex) {
+    var allUsedFontNames = Array.isArray(rewriteStats.detectedFonts) ? rewriteStats.detectedFonts.slice() : [];
+    if (Array.isArray(aeSummary.results)) {
+      for (var arIdx = 0; arIdx < aeSummary.results.length; arIdx++) {
+        var aeFonts = aeSummary.results[arIdx].usedFonts;
+        if (Array.isArray(aeFonts)) {
+          for (var af = 0; af < aeFonts.length; af++) allUsedFontNames.push(aeFonts[af]);
+        }
+      }
+    }
+    if (allUsedFontNames.length > 0) {
+      onProgress({
+        phase: "collecting_fonts",
+        fileIndex: totalFiles,
+        totalFiles: totalFiles,
+        currentFile: allUsedFontNames.length + " font toplanıyor…",
+        copiedBytes: copiedBytes,
+        totalBytes: totalBytes,
+        percent: 99
+      });
+      fontSummary = collectUsedFontsToPackage(allUsedFontNames, plan.packageRootDir, fontIndex);
     }
   }
 
@@ -1700,7 +1984,7 @@ async function executePackagePlan(plan, hooks) {
   var reportPath = path.join(plan.packageRootDir, "Paket_Raporu.html");
 
   var manifestData = {
-    generator: "BinPackager Pro v1.1.0",
+    generator: "BinPackager Pro v1.2.0",
     createdAt: new Date().toISOString(),
     durationMs: durationMs,
     sourceProject: plan.sourcePrprojPath,
@@ -1710,6 +1994,7 @@ async function executePackagePlan(plan, hooks) {
     stats: plan.stats,
     rewrittenMediaBlocks: rewriteStats.rewrittenMediaBlocks,
     afterEffectsCollection: aeSummary,
+    fontsCollection: fontSummary,
     offlineItems: plan.offlineItems,
     files: plan.transfers.map(function (t) {
       return {
@@ -1723,7 +2008,7 @@ async function executePackagePlan(plan, hooks) {
   };
 
   fs.writeFileSync(manifestPath, JSON.stringify(manifestData, null, 2), "utf8");
-  fs.writeFileSync(reportPath, generateHtmlReport(plan, rewriteStats, durationMs, aeSummary), "utf8");
+  fs.writeFileSync(reportPath, generateHtmlReport(plan, rewriteStats, durationMs, aeSummary, fontSummary), "utf8");
 
   onProgress({
     phase: "completed",
@@ -1744,6 +2029,7 @@ async function executePackagePlan(plan, hooks) {
     copiedBytes: copiedBytes,
     rewrittenMediaBlocks: rewriteStats.rewrittenMediaBlocks,
     aeSummary: aeSummary,
+    fontSummary: fontSummary,
     durationMs: durationMs
   };
 }
@@ -1753,6 +2039,8 @@ var api = {
   sanitizeSegment: sanitizeSegment,
   formatBytesHuman: formatBytesHuman,
   inspectPrprojMediaMetadata: inspectPrprojMediaMetadata,
+  buildSystemFontIndex: buildSystemFontIndex,
+  collectUsedFontsToPackage: collectUsedFontsToPackage,
   detectAfterEffectsApp: detectAfterEffectsApp,
   collectAfterEffectsProjectsBatch: collectAfterEffectsProjectsBatch,
   buildPackagePlan: buildPackagePlan,

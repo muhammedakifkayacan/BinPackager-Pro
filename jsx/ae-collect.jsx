@@ -244,6 +244,7 @@
         copiedAssets: 0,
         copiedBytes: 0,
         missingAssets: [],
+        usedFonts: [],
         error: ""
       };
 
@@ -329,6 +330,31 @@
               item.setProxy(copiedBySrcKey[pKey].file);
             }
           } catch (eProxy) {}
+        }
+
+        // Collect PostScript font names used in any TextLayer across all compositions
+        var seenFonts = {};
+        for (var c = 1; c <= app.project.numItems; c++) {
+          var comp = app.project.item(c);
+          if (!(comp instanceof CompItem)) continue;
+          for (var l = 1; l <= comp.numLayers; l++) {
+            var layer = comp.layer(l);
+            if (layer instanceof TextLayer) {
+              try {
+                var textProp = layer.property("Source Text");
+                if (textProp) {
+                  var td = textProp.value;
+                  if (td && td.font) {
+                    var fName = String(td.font);
+                    if (fName && !seenFonts[fName]) {
+                      seenFonts[fName] = true;
+                      jobRes.usedFonts.push(fName);
+                    }
+                  }
+                }
+              } catch (eFont) {}
+            }
+          }
         }
 
         var destAepFile = new File(job.destAep);
