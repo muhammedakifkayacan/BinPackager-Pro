@@ -165,6 +165,50 @@ var BinPackagerHost = (function () {
     return s;
   }
 
+  function isSeqImagePath(p) {
+    if (!p) return false;
+    var s = String(p);
+    var dot = s.lastIndexOf(".");
+    if (dot === -1) return false;
+    var ext = s.slice(dot).toLowerCase();
+    return (
+      ext === ".png" || ext === ".jpg" || ext === ".jpeg" ||
+      ext === ".tif" || ext === ".tiff" || ext === ".exr" ||
+      ext === ".dpx" || ext === ".tga" || ext === ".bmp" || ext === ".cin"
+    );
+  }
+
+  function detectPremiereImageSequence(item, mediaPath) {
+    if (!isSeqImagePath(mediaPath)) return false;
+    var metaXml = "";
+    try {
+      if (item.getProjectMetadata) {
+        metaXml = String(item.getProjectMetadata() || "");
+      }
+    } catch (eMeta) {}
+
+    if (metaXml) {
+      // Premiere tags single photos as "Still Image", whereas imported Image Sequences are tagged "Video"
+      if (metaXml.indexOf(">Still Image<") !== -1) {
+        return false;
+      }
+      if (metaXml.indexOf(">Video<") !== -1 || /Column\.Intrinsic\.MediaTimebase[^>]*>[^<]*fps/i.test(metaXml)) {
+        return true;
+      }
+    }
+
+    try {
+      if (item.getFootageInterpretation) {
+        var interp = item.getFootageInterpretation();
+        if (interp && typeof interp.frameRate === "number" && interp.frameRate >= 1 && interp.frameRate <= 240) {
+          return true;
+        }
+      }
+    } catch (eInterp) {}
+
+    return false;
+  }
+
   function collectDirectTrackNodeIds(seq) {
     var map = {};
     if (!seq) return map;
@@ -450,6 +494,11 @@ var BinPackagerHost = (function () {
               treePath = String(child.treePath || "");
             } catch (eTP) {}
 
+            var isImgSeq = false;
+            if (!isSeq && mediaPath) {
+              isImgSeq = detectPremiereImageSequence(child, mediaPath);
+            }
+
             var usedSeqs = itemUsedInSeqs[childNodeId] ? itemUsedInSeqs[childNodeId] : [];
 
             items.push({
@@ -457,6 +506,7 @@ var BinPackagerHost = (function () {
               name: childName,
               kind: kind,
               isSequence: isSeq,
+              isImageSequence: isImgSeq,
               binPath: copyArray(currentBinPath),
               treePath: treePath,
               mediaPath: mediaPath,

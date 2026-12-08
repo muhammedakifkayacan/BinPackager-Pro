@@ -247,11 +247,11 @@ function detectImageSequenceFrames(firstFramePath, itemDisplayName, isMarkedNonS
   if (!SEQ_FRAME_EXTS[ext.toLowerCase()]) return null;
 
   var base = path.basename(firstFramePath, ext);
-  var match = /^(.*?)(\d{2,8})$/.exec(base);
+  var match = /^(.*?)(\d{1,8})$/.exec(base);
   if (!match) return null;
 
   // Avoid treating ordinary single photos (IMG_1234.JPG) as sequences unless Premiere marks
-  // the clip as non-still video stream OR the clip name in Premiere indicates a sequence/range
+  // the clip as an Image Sequence (Video / non-still) OR the clip name indicates a frame range
   var nameLooksSequential = Boolean(
     itemDisplayName &&
     (/\[\d+\s*-\s*\d+\]/.test(itemDisplayName) || itemDisplayName.toLowerCase().indexOf("sequence") !== -1)
@@ -278,7 +278,7 @@ function detectImageSequenceFrames(firstFramePath, itemDisplayName, isMarkedNonS
     var fbase = fname.slice(0, fname.length - ext.length);
     if (fbase.indexOf(prefix) !== 0) continue;
     var tail = fbase.slice(prefix.length);
-    if (/^\d+$/.test(tail) && (tail.length === digitLen || tail.length >= 2)) {
+    if (/^\d+$/.test(tail) && (tail.length === digitLen || tail.length >= 1)) {
       frames.push(path.join(dir, fname));
     }
   }
@@ -607,22 +607,21 @@ function buildPackagePlan(scanData, userOptions) {
     if (alreadyCopied && !options.duplicateAcrossBins) {
       deduplicatedRefsCount++;
     } else {
-      // Check if this item is an Image Sequence
+      // Check if this item is an Image Sequence (PNG/EXR/DPX/TGA/JPG sequence)
       var seqFrames = null;
       if (options.includeImageSequences) {
         seqFrames = detectImageSequenceFrames(
           item.mediaPath,
           item.name,
-          Boolean(prprojMeta.nonStillPaths[srcKey])
+          Boolean(item.isImageSequence || prprojMeta.nonStillPaths[srcKey])
         );
       }
 
       if (seqFrames && seqFrames.length > 1) {
-        // Place image sequence into its own clean subfolder inside the Bin
-        var seqFolderName = sanitizeSegment(
-          String(item.name || path.basename(item.mediaPath, path.extname(item.mediaPath))).replace(/\.[^.]+$/, ""),
-          "ImageSequence"
-        );
+        // Place image sequence into its own clean subfolder inside the Bin, preserving its source folder name
+        var parentFolderName = path.basename(path.dirname(item.mediaPath));
+        var fallbackSeqName = String(item.name || path.basename(item.mediaPath, path.extname(item.mediaPath))).replace(/\.[^.]+$/, "");
+        var seqFolderName = sanitizeSegment(parentFolderName || fallbackSeqName, "ImageSequence");
         var seqRelDir = itemRelDir ? (itemRelDir + "/" + seqFolderName) : seqFolderName;
         for (var f = 0; f < seqFrames.length; f++) {
           addTransfer(

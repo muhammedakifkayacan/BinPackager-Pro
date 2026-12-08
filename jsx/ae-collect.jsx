@@ -134,7 +134,7 @@
     if (dot === -1) return null;
     var ext = name.slice(dot);
     var base = name.slice(0, dot);
-    var m = /^(.*?)(\d{2,8})$/.exec(base);
+    var m = /^(.*?)(\d{1,8})$/.exec(base);
     if (!m) return null;
 
     var prefix = m[1];
@@ -162,7 +162,8 @@
       return decodeURI(a.name).localeCompare(decodeURI(b.name));
     });
 
-    var seqFolderName = sanitizeSeg(String(itemName || prefix).replace(/\.[^.]+$/, ""), "Sequence");
+    var parentName = srcFolder ? decodeURI(srcFolder.name) : "";
+    var seqFolderName = sanitizeSeg(parentName || String(itemName || prefix).replace(/\.[^.]+$/, ""), "Sequence");
     var seqDir = ensureFolderTree(destParentDir.fsName + "/" + seqFolderName);
     var firstDest = null;
     var totalBytes = 0;

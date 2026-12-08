@@ -189,7 +189,7 @@ async function runTests() {
     assert(fs.existsSync(path.join(pkgRoot, "01_Çekimler/A_Kamera- Röportaj/C0001.xmp")));
     assert(fs.existsSync(path.join(pkgRoot, "_Proxies/01_Çekimler/A_Kamera- Röportaj/C0001_Proxy.mp4")));
     assert(fs.existsSync(path.join(pkgRoot, "03_Ses & Müzik/Müzik & Tema.wav")));
-    assert(fs.existsSync(path.join(pkgRoot, "04_VFX/intro_[0001-0003]/intro_0003.exr")));
+    assert(fs.existsSync(path.join(pkgRoot, "04_VFX/VFX/intro_0003.exr")));
     assert(fs.existsSync(path.join(pkgRoot, "_Motion_Graphics_Media/Apple Lower Third/bg_plate.png")));
     assert(fs.existsSync(path.join(pkgRoot, "05_Boş_Klasör")));
     assert(fs.existsSync(summary.reportPath));
