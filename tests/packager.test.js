@@ -19,10 +19,15 @@ function writeDummyFile(filePath, content) {
 
 async function runTests() {
   try {
-    console.log("1. Validating ExtendScript host.jsx ES3 compatibility & nested sequence traversal...");
+    console.log("1. Validating ExtendScript host.jsx & ae-collect.jsx ES3 compatibility...");
     const hostJsxCode = fs.readFileSync(path.join(repoRoot, "jsx", "host.jsx"), "utf8");
+    const aeCollectCode = fs.readFileSync(path.join(repoRoot, "jsx", "ae-collect.jsx"), "utf8");
     assert(!/\b(let|const)\s+/.test(hostJsxCode), "host.jsx must not use ES6 let/const");
     assert(hostJsxCode.indexOf("=>") === -1, "host.jsx must not use arrow functions");
+    assert(!/\b(let|const)\s+/.test(aeCollectCode), "ae-collect.jsx must not use ES6 let/const");
+    assert(aeCollectCode.indexOf("=>") === -1, "ae-collect.jsx must not use arrow functions");
+    assert.strictEqual(typeof core.detectAfterEffectsApp, "function");
+    assert.strictEqual(typeof core.collectAfterEffectsProjectsBatch, "function");
 
     const srcRoot = path.join(scratchBase, "sources");
     const card1Clip = writeDummyFile(path.join(srcRoot, "Card1/C0001.MP4"), Buffer.alloc(4096, 0x41));

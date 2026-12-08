@@ -91,6 +91,7 @@
     chkImageSequences: document.getElementById("chkImageSequences"),
     chkSidecars: document.getElementById("chkSidecars"),
     chkMogrtMedia: document.getElementById("chkMogrtMedia"),
+    chkCollectAep: document.getElementById("chkCollectAep"),
     chkProxies: document.getElementById("chkProxies"),
     chkDuplicateBins: document.getElementById("chkDuplicateBins"),
     chkScratchDisks: document.getElementById("chkScratchDisks"),
@@ -170,6 +171,7 @@
       includeImageSequences: el.chkImageSequences.checked,
       includeSidecars: el.chkSidecars.checked,
       includeMogrtMedia: el.chkMogrtMedia.checked,
+      collectAfterEffectsProjects: el.chkCollectAep.checked,
       createEmptyBins: el.chkCreateEmptyBins.checked,
       duplicateAcrossBins: el.chkDuplicateBins.checked,
       normalizeScratchDisks: el.chkScratchDisks.checked,
@@ -400,6 +402,9 @@
     if (plan.stats.countsByRole.mogrt > 0) {
       notes.push(plan.stats.countsByRole.mogrt + " MOGRT kapsül medyası eklendi");
     }
+    if (plan.stats.aepFilesCount > 0 && opts.collectAfterEffectsProjects) {
+      notes.push(plan.stats.aepFilesCount + " After Effects (.aep) projesi iç bağlı medyalarıyla toplanacak");
+    }
     if (plan.stats.countsByRole.sequence_frame > 0) {
       notes.push((plan.stats.countsByRole.sequence_frame + 1) + " kare görüntü dizisi algılandı");
     }
@@ -546,16 +551,21 @@
         );
       }
 
-      // 4. Execute high-speed verified copy + surgical .prproj XML path rewrite
+      // 4. Execute high-speed verified copy + surgical .prproj XML path rewrite + AE .aep collection
+      var resolvedExtRoot = cleanCepFsPath(csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION));
       var summary = await packagerCore.executePackagePlan(plan, {
         abortSignal: state.abortSignal,
+        extensionRootDir: resolvedExtRoot,
         sourcePrprojOverride: tempTrimmedPrprojPath || plan.sourcePrprojPath,
         onProgress: function (p) {
           el.progressFill.style.width = p.percent + "%";
           el.progressPct.textContent = p.percent + "%";
           if (p.phase === "rewriting_prproj") {
             el.progressLabel.textContent = ".prproj medya bağlantıları yeni klasörlere güncelleniyor…";
-            el.progressSub.textContent = plan.prprojFileName;
+            el.progressSub.textContent = p.currentFile || plan.prprojFileName;
+          } else if (p.phase === "collecting_aep") {
+            el.progressLabel.textContent = "After Effects (.aep) bağlı medyaları toplanıyor…";
+            el.progressSub.textContent = p.currentFile || "";
           } else if (p.phase === "completed") {
             el.progressLabel.textContent = "Tamamlandı!";
             el.progressSub.textContent = "";
@@ -570,9 +580,22 @@
       });
 
       state.lastResult = summary;
+      var aeNoteHtml = "";
+      if (summary.aeSummary && summary.aeSummary.requestedCount > 0) {
+        if (summary.aeSummary.collectedCount > 0) {
+          aeNoteHtml =
+            "<br/>🎞️ <strong>" + summary.aeSummary.collectedCount + " After Effects (.aep)</strong> projesinden <strong>" +
+            summary.aeSummary.copiedAssets + " bağlı medya (" + packagerCore.formatBytesHuman(summary.aeSummary.copiedBytes) +
+            ")</strong> toplandı.";
+        }
+        if (summary.aeSummary.warning) {
+          aeNoteHtml += "<br/>⚠️ AE Notu: " + escapeHtml(summary.aeSummary.warning);
+        }
+      }
       el.resultSummaryText.innerHTML =
         "<strong>" + summary.copiedFiles + " dosya (" + packagerCore.formatBytesHuman(summary.copiedBytes) + ")</strong> Premiere klasör yapısına göre paketlendi ve <strong>" +
-        summary.rewrittenMediaBlocks + " medya bağı</strong> <code>.prproj</code> içinde güncellendi.<br/>Konum: <code>" +
+        summary.rewrittenMediaBlocks + " medya bağı</strong> <code>.prproj</code> içinde güncellendi." +
+        aeNoteHtml + "<br/>Konum: <code>" +
         escapeHtml(summary.packageRootDir) + "</code>";
       el.resultCard.classList.remove("hidden");
     } catch (err) {
@@ -618,6 +641,7 @@
         includeImageSequences: el.chkImageSequences.checked,
         includeSidecars: el.chkSidecars.checked,
         includeMogrtMedia: el.chkMogrtMedia.checked,
+        collectAfterEffectsProjects: el.chkCollectAep.checked,
         duplicateAcrossBins: el.chkDuplicateBins.checked,
         normalizeScratchDisks: el.chkScratchDisks.checked
       }));
@@ -641,6 +665,7 @@
       if (typeof p.includeImageSequences === "boolean") el.chkImageSequences.checked = p.includeImageSequences;
       if (typeof p.includeSidecars === "boolean") el.chkSidecars.checked = p.includeSidecars;
       if (typeof p.includeMogrtMedia === "boolean") el.chkMogrtMedia.checked = p.includeMogrtMedia;
+      if (typeof p.collectAfterEffectsProjects === "boolean") el.chkCollectAep.checked = p.collectAfterEffectsProjects;
       if (typeof p.duplicateAcrossBins === "boolean") el.chkDuplicateBins.checked = p.duplicateAcrossBins;
       if (typeof p.normalizeScratchDisks === "boolean") el.chkScratchDisks.checked = p.normalizeScratchDisks;
     } catch (e) {}
@@ -707,7 +732,7 @@
 
     var checkboxes = [
       el.chkUseMediaSubfolder, el.chkCreateEmptyBins, el.chkTrimUnused,
-      el.chkImageSequences, el.chkSidecars, el.chkMogrtMedia,
+      el.chkImageSequences, el.chkSidecars, el.chkMogrtMedia, el.chkCollectAep,
       el.chkProxies, el.chkDuplicateBins, el.chkScratchDisks
     ];
     for (var c = 0; c < checkboxes.length; c++) {
@@ -727,13 +752,6 @@
     el.inpPackageName.addEventListener("input", function () {
       state.packageNameManuallyEdited = true;
       rebuildPlanAndRender();
-    });
-
-    // Auto-refresh when panel regains focus in Premiere Pro
-    window.addEventListener("focus", function () {
-      if (!state.isPackaging) {
-        refreshProjectScan();
-      }
     });
   }
 

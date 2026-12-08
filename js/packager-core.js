@@ -14,9 +14,11 @@ if (!_nodeReq) {
 }
 
 var fs = _nodeReq("fs");
+var os = _nodeReq("os");
 var path = _nodeReq("path");
 var stream = _nodeReq("stream");
 var zlib = _nodeReq("zlib");
+var childProcess = _nodeReq("child_process");
 var StringDecoder = _nodeReq("string_decoder").StringDecoder;
 
 var VIDEO_EXTS = {
@@ -479,6 +481,7 @@ function buildPackagePlan(scanData, userOptions) {
     includeImageSequences: true,
     includeSidecars: true,
     includeMogrtMedia: true,
+    collectAfterEffectsProjects: true,
     createEmptyBins: false,
     duplicateAcrossBins: false,         // false = copy physical file once even if duplicated in multiple bins
     normalizeScratchDisks: true,
@@ -721,6 +724,7 @@ function buildPackagePlan(scanData, userOptions) {
 
   // Calculate summary stats & build hierarchical folder tree for UI preview
   var totalBytes = 0;
+  var aepFilesCount = 0;
   var countsByRole = {
     media: 0,
     proxy: 0,
@@ -733,6 +737,9 @@ function buildPackagePlan(scanData, userOptions) {
     totalBytes += transfers[tr].sizeBytes;
     var r = transfers[tr].role;
     countsByRole[r] = (countsByRole[r] || 0) + 1;
+    if (path.extname(transfers[tr].sourcePath || "").toLowerCase() === ".aep") {
+      aepFilesCount++;
+    }
   }
 
   var tree = buildPreviewTree(packageFolderName, prprojFileName, transfers, emptyBinRelDirs);
@@ -776,7 +783,8 @@ function buildPackagePlan(scanData, userOptions) {
       deduplicatedRefsCount: deduplicatedRefsCount,
       collisionRenamedCount: collisionRenamedCount,
       syntheticSkippedCount: syntheticSkippedCount,
-      emptyBinsCreatedCount: emptyBinRelDirs.length
+      emptyBinsCreatedCount: emptyBinRelDirs.length,
+      aepFilesCount: aepFilesCount
     },
     tree: tree
   };
@@ -1278,7 +1286,7 @@ function formatBytesHuman(bytes) {
   return (idx === 0 ? String(val) : val.toFixed(idx >= 3 ? 2 : 1)) + " " + units[idx];
 }
 
-function generateHtmlReport(plan, rewriteStats, durationMs) {
+function generateHtmlReport(plan, rewriteStats, durationMs, aeSummary) {
   function esc(s) {
     return encodeXmlEntities(String(s || ""));
   }
@@ -1306,6 +1314,26 @@ function generateHtmlReport(plan, rewriteStats, durationMs) {
     offlineHtml += "</ul>";
   }
 
+  var aeHtml = "";
+  if (aeSummary && aeSummary.requestedCount > 0) {
+    aeHtml = "<h2>🎞️ After Effects (.aep) Bağlı Medya Paketleme</h2><ul>";
+    if (aeSummary.warning) {
+      aeHtml += "<li>⚠️ " + esc(aeSummary.warning) + "</li>";
+    }
+    if (Array.isArray(aeSummary.results)) {
+      for (var ai = 0; ai < aeSummary.results.length; ai++) {
+        var ar = aeSummary.results[ai];
+        aeHtml += "<li><strong>" + esc(path.basename(ar.destAep || ar.srcAep)) + "</strong> — " +
+          (ar.ok
+            ? ("✅ " + ar.copiedAssets + " bağlı dosya (" + formatBytesHuman(ar.copiedBytes) + ") <code>" + esc(path.basename(ar.footageDir)) + "/</code> içine toplandı")
+            : ("⚠️ Hata: " + esc(ar.error))) +
+          (ar.missingAssets && ar.missingAssets.length > 0 ? (" · " + ar.missingAssets.length + " eksik AE medyası") : "") +
+          "</li>";
+      }
+    }
+    aeHtml += "</ul>";
+  }
+
   return [
     "<!DOCTYPE html><html lang='tr'><head><meta charset='UTF-8'>",
     "<title>Paket Raporu — " + esc(plan.packageFolderName) + "</title>",
@@ -1327,11 +1355,198 @@ function generateHtmlReport(plan, rewriteStats, durationMs) {
     "<div class='card'><div class='k'>Güncellenen .prproj Medya Bağı</div><div class='v'>" + rewriteStats.rewrittenMediaBlocks + "</div></div>",
     "<div class='card'><div class='k'>Offline / Atlanan</div><div class='v'>" + plan.stats.offlineCount + "</div></div>",
     "</div>",
+    aeHtml,
     offlineHtml,
     "<h2>📂 Paket Klasör Yapısı (Premiere Bin Hiyerarşisi)</h2>",
     "<div class='tree'>" + renderTreeHtml(plan.tree, 0) + "</div>",
     "</body></html>"
   ].join("\n");
+}
+
+/**
+ * Detects an installed Adobe After Effects application on macOS or Windows.
+ * Prefers a currently running AE instance on macOS, otherwise picks the latest installed version.
+ */
+function detectAfterEffectsApp() {
+  if (process.platform === "darwin") {
+    try {
+      var psOut = childProcess.execFileSync("ps", ["-Ao", "comm"], { encoding: "utf8", timeout: 4000 });
+      var runningMatch = /\/(Adobe After Effects [0-9]{4}(?: \(Beta\))?)\.app\//i.exec(psOut);
+      if (runningMatch && runningMatch[1]) {
+        return { platform: "darwin", appName: runningMatch[1] };
+      }
+    } catch (ePs) {}
+
+    try {
+      var apps = fs.readdirSync("/Applications").filter(function (name) {
+        return /^Adobe After Effects \d{4}/i.test(name);
+      });
+      apps.sort().reverse();
+      for (var i = 0; i < apps.length; i++) {
+        var appBundle = path.join("/Applications", apps[i], apps[i] + ".app");
+        if (fs.existsSync(appBundle)) {
+          return { platform: "darwin", appName: apps[i] };
+        }
+      }
+    } catch (eApps) {}
+    return null;
+  }
+
+  if (process.platform === "win32") {
+    var adobeRoot = path.join(process.env.ProgramFiles || "C:\\Program Files", "Adobe");
+    try {
+      var dirs = fs.readdirSync(adobeRoot).filter(function (name) {
+        return /^Adobe After Effects \d{4}/i.test(name);
+      });
+      dirs.sort().reverse();
+      for (var w = 0; w < dirs.length; w++) {
+        var exe = path.join(adobeRoot, dirs[w], "Support Files", "AfterFX.exe");
+        if (fs.existsSync(exe)) {
+          return { platform: "win32", exePath: exe, appName: dirs[w] };
+        }
+      }
+    } catch (eWin) {}
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Runs jsx/ae-collect.jsx inside Adobe After Effects to collect all linked footage
+ * for every packaged .aep project and relink them inside the packaged .aep copy.
+ */
+function collectAfterEffectsProjectsBatch(aepJobs, extensionRootDir) {
+  return new Promise(function (resolve) {
+    if (!aepJobs || aepJobs.length === 0) {
+      return resolve({ requestedCount: 0, collectedCount: 0, copiedAssets: 0, copiedBytes: 0, results: [], warning: "" });
+    }
+
+    var aeInfo = detectAfterEffectsApp();
+    if (!aeInfo) {
+      return resolve({
+        requestedCount: aepJobs.length,
+        collectedCount: 0,
+        copiedAssets: 0,
+        copiedBytes: 0,
+        results: [],
+        warning: "Bilgisayarda Adobe After Effects bulunamadığı için .aep dosyaları ham kopyalandı (iç bağlı medyalar toplanamadı)."
+      });
+    }
+
+    var aeScriptCandidates = [];
+    if (extensionRootDir) {
+      aeScriptCandidates.push(path.join(extensionRootDir, "jsx", "ae-collect.jsx"));
+    }
+    if (typeof __dirname === "string") {
+      aeScriptCandidates.push(path.resolve(__dirname, "..", "jsx", "ae-collect.jsx"));
+    }
+    var aeScriptSource = null;
+    for (var s = 0; s < aeScriptCandidates.length; s++) {
+      if (fs.existsSync(aeScriptCandidates[s])) {
+        aeScriptSource = fs.readFileSync(aeScriptCandidates[s], "utf8");
+        break;
+      }
+    }
+    if (!aeScriptSource) {
+      return resolve({
+        requestedCount: aepJobs.length,
+        collectedCount: 0,
+        copiedAssets: 0,
+        copiedBytes: 0,
+        results: [],
+        warning: "jsx/ae-collect.jsx betiği bulunamadığı için .aep dosyaları ham kopyalandı."
+      });
+    }
+
+    var stamp = Date.now() + "_" + Math.floor(Math.random() * 10000);
+    var manifestPath = path.join(os.tmpdir(), "bp_ae_manifest_" + stamp + ".json");
+    var resultPath = path.join(os.tmpdir(), "bp_ae_result_" + stamp + ".json");
+    var runnerJsxPath = path.join(os.tmpdir(), "bp_ae_run_" + stamp + ".jsx");
+
+    fs.writeFileSync(manifestPath, JSON.stringify({ resultPath: resultPath, jobs: aepJobs }, null, 2), "utf8");
+
+    var escapedManifest = manifestPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    var runnerCode = 'var __BP_AE_MANIFEST_PATH = "' + escapedManifest + '";\n' + aeScriptSource;
+    fs.writeFileSync(runnerJsxPath, runnerCode, "utf8");
+
+    function cleanupTemp() {
+      try { if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath); } catch (e1) {}
+      try { if (fs.existsSync(resultPath)) fs.unlinkSync(resultPath); } catch (e2) {}
+      try { if (fs.existsSync(runnerJsxPath)) fs.unlinkSync(runnerJsxPath); } catch (e3) {}
+    }
+
+    function parseAndFinish(execErr) {
+      var summary = {
+        requestedCount: aepJobs.length,
+        aeApp: aeInfo.appName,
+        collectedCount: 0,
+        copiedAssets: 0,
+        copiedBytes: 0,
+        results: [],
+        warning: ""
+      };
+      try {
+        if (fs.existsSync(resultPath)) {
+          var parsed = JSON.parse(fs.readFileSync(resultPath, "utf8"));
+          if (!parsed.ok) {
+            summary.warning = parsed.error || "After Effects .aep paketleme tamamlanamadı.";
+          }
+          if (Array.isArray(parsed.results)) {
+            summary.results = parsed.results;
+            for (var r = 0; r < parsed.results.length; r++) {
+              if (parsed.results[r].ok) {
+                summary.collectedCount++;
+                summary.copiedAssets += parsed.results[r].copiedAssets || 0;
+                summary.copiedBytes += parsed.results[r].copiedBytes || 0;
+              }
+            }
+          }
+        } else {
+          summary.warning = execErr
+            ? ("After Effects çalıştırılamadı (" + execErr.message + "); .aep dosyaları ham kopyalandı.")
+            : "After Effects sonuç dosyası üretmedi; .aep dosyaları ham kopyalandı.";
+        }
+      } catch (eParse) {
+        summary.warning = "After Effects sonucu okunamadı: " + eParse.message;
+      } finally {
+        cleanupTemp();
+      }
+      resolve(summary);
+    }
+
+    if (aeInfo.platform === "darwin") {
+      var appleScript =
+        'tell application "' + aeInfo.appName.replace(/"/g, '\\"') + '"\n' +
+        '  DoScriptFile (POSIX file "' + runnerJsxPath.replace(/"/g, '\\"') + '")\n' +
+        "end tell";
+      childProcess.execFile("osascript", ["-e", appleScript], { timeout: 600000 }, function (err) {
+        parseAndFinish(err);
+      });
+    } else if (aeInfo.platform === "win32") {
+      childProcess.execFile(aeInfo.exePath, ["-r", runnerJsxPath], { timeout: 600000 }, function (err) {
+        // AfterFX.exe -r may return immediately if AE is already open; poll briefly for resultPath
+        var deadline = Date.now() + 180000;
+        function pollWin() {
+          if (fs.existsSync(resultPath) || Date.now() > deadline) {
+            return parseAndFinish(err);
+          }
+          setTimeout(pollWin, 600);
+        }
+        pollWin();
+      });
+    } else {
+      cleanupTemp();
+      resolve({
+        requestedCount: aepJobs.length,
+        collectedCount: 0,
+        copiedAssets: 0,
+        copiedBytes: 0,
+        results: [],
+        warning: "Desteklenmeyen işletim sistemi; .aep dosyaları ham kopyalandı."
+      });
+    }
+  });
 }
 
 /**
@@ -1445,6 +1660,40 @@ async function executePackagePlan(plan, hooks) {
     }
   );
 
+  // Collect After Effects (.aep) internal linked footage if enabled and .aep projects exist
+  var aeSummary = { requestedCount: 0, collectedCount: 0, copiedAssets: 0, copiedBytes: 0, results: [], warning: "" };
+  if (plan.options.collectAfterEffectsProjects !== false) {
+    var seenAep = {};
+    var aepJobs = [];
+    for (var ai = 0; ai < plan.transfers.length; ai++) {
+      var trItem = plan.transfers[ai];
+      if (path.extname(trItem.sourcePath || "").toLowerCase() === ".aep") {
+        if (!seenAep[trItem.sourceKey]) {
+          seenAep[trItem.sourceKey] = true;
+          var aepStem = path.basename(trItem.destPath, path.extname(trItem.destPath));
+          aepJobs.push({
+            srcAep: trItem.sourcePath,
+            destAep: trItem.destPath,
+            footageDir: path.join(path.dirname(trItem.destPath), aepStem + " (Footage)")
+          });
+        }
+      }
+    }
+
+    if (aepJobs.length > 0) {
+      onProgress({
+        phase: "collecting_aep",
+        fileIndex: totalFiles,
+        totalFiles: totalFiles,
+        currentFile: aepJobs.length + " After Effects (.aep) projesi toplanıyor…",
+        copiedBytes: copiedBytes,
+        totalBytes: totalBytes,
+        percent: 99
+      });
+      aeSummary = await collectAfterEffectsProjectsBatch(aepJobs, cb.extensionRootDir || "");
+    }
+  }
+
   var durationMs = Date.now() - startedAt;
 
   // Write manifest & HTML summary report
@@ -1452,7 +1701,7 @@ async function executePackagePlan(plan, hooks) {
   var reportPath = path.join(plan.packageRootDir, "Paket_Raporu.html");
 
   var manifestData = {
-    generator: "BinPackager Pro v1.0.0",
+    generator: "BinPackager Pro v1.1.0",
     createdAt: new Date().toISOString(),
     durationMs: durationMs,
     sourceProject: plan.sourcePrprojPath,
@@ -1461,6 +1710,7 @@ async function executePackagePlan(plan, hooks) {
     scopeMode: plan.options.scopeMode,
     stats: plan.stats,
     rewrittenMediaBlocks: rewriteStats.rewrittenMediaBlocks,
+    afterEffectsCollection: aeSummary,
     offlineItems: plan.offlineItems,
     files: plan.transfers.map(function (t) {
       return {
@@ -1474,7 +1724,7 @@ async function executePackagePlan(plan, hooks) {
   };
 
   fs.writeFileSync(manifestPath, JSON.stringify(manifestData, null, 2), "utf8");
-  fs.writeFileSync(reportPath, generateHtmlReport(plan, rewriteStats, durationMs), "utf8");
+  fs.writeFileSync(reportPath, generateHtmlReport(plan, rewriteStats, durationMs, aeSummary), "utf8");
 
   onProgress({
     phase: "completed",
@@ -1494,6 +1744,7 @@ async function executePackagePlan(plan, hooks) {
     copiedFiles: totalFiles,
     copiedBytes: copiedBytes,
     rewrittenMediaBlocks: rewriteStats.rewrittenMediaBlocks,
+    aeSummary: aeSummary,
     durationMs: durationMs
   };
 }
@@ -1503,6 +1754,8 @@ var api = {
   sanitizeSegment: sanitizeSegment,
   formatBytesHuman: formatBytesHuman,
   inspectPrprojMediaMetadata: inspectPrprojMediaMetadata,
+  detectAfterEffectsApp: detectAfterEffectsApp,
+  collectAfterEffectsProjectsBatch: collectAfterEffectsProjectsBatch,
   buildPackagePlan: buildPackagePlan,
   rewritePrprojFile: rewritePrprojFile,
   executePackagePlan: executePackagePlan
